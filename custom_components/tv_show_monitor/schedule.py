@@ -77,6 +77,26 @@ def cached_episodes(state: LastKnownState) -> tuple[EpisodeInfo, ...]:
     return tuple(episodes.values())
 
 
+def actionable_episodes(state: LastKnownState) -> tuple[EpisodeInfo, ...]:
+    """Return episodes eligible for events or an automation-facing timestamp."""
+    if (
+        not state.has_successful_value
+        or state.consecutive_not_found >= MISSING_SHOW_404_THRESHOLD
+    ):
+        return ()
+    # A previous pointer alone is useful for display. It becomes eligible for
+    # catch-up only when the episode was already tracked or is in the list.
+    episodes = {episode.episode_id: episode for episode in state.episodes}
+    if state.episode is not None:
+        episodes[state.episode.episode_id] = state.episode
+    unconfirmed = set(state.unconfirmed_episode_ids)
+    return tuple(
+        episode
+        for episode_id, episode in episodes.items()
+        if episode_id not in unconfirmed
+    )
+
+
 def bounded_episodes(
     episodes: tuple[EpisodeInfo, ...], now: datetime, zone: ZoneInfo
 ) -> tuple[tuple[EpisodeInfo, ...], bool]:
@@ -97,6 +117,56 @@ def bounded_episodes(
     return (
         (*recent[-MAX_RECENT_EPISODES:], *upcoming[:MAX_UPCOMING_EPISODES]),
         len(upcoming) > MAX_UPCOMING_EPISODES or len(recent) > MAX_RECENT_EPISODES,
+    )
+
+
+def reconcile_episode_cache(
+    state: LastKnownState,
+    schedule: ShowScheduleInfo,
+    now: datetime,
+    zone: ZoneInfo,
+    *,
+    verified: bool,
+) -> tuple[tuple[EpisodeInfo, ...], bool, tuple[int, ...]]:
+    """Keep useful cached dates while honoring direct evidence about pointers."""
+    if verified and schedule.episode_list is not None:
+        episodes = {episode.episode_id: episode for episode in schedule.episode_list}
+    else:
+        episodes = {episode.episode_id: episode for episode in state.episodes}
+        if state.episode is not None:
+            episodes[state.episode.episode_id] = state.episode
+
+    next_episode, previous = schedule.next_episode, schedule.previous_episode
+    # A complete list plus a positive next pointer can revalidate retained
+    # episodes. A fresh empty next pointer still contradicts its former head.
+    unconfirmed = (
+        set() if verified and next_episode else set(state.unconfirmed_episode_ids)
+    )
+    if next_episode is not None:
+        episodes[next_episode.episode_id] = next_episode
+        unconfirmed.discard(next_episode.episode_id)
+    elif state.episode is not None and not has_aired(state.episode, now, zone):
+        unconfirmed.add(state.episode.episode_id)
+
+    # Preserve ordinary progression, even when only the previous pointer
+    # confirms an airing. Keep unrelated imported history on the display path.
+    if (
+        previous is not None
+        and previous.episode_id in episodes
+        and has_aired(previous, now, zone)
+    ):
+        episodes[previous.episode_id] = previous
+        unconfirmed.discard(previous.episode_id)
+
+    bounded, truncated = bounded_episodes(tuple(episodes.values()), now, zone)
+    return (
+        bounded,
+        truncated or (not verified and state.episodes_truncated),
+        tuple(
+            episode.episode_id
+            for episode in bounded
+            if episode.episode_id in unconfirmed
+        ),
     )
 
 
@@ -126,7 +196,11 @@ def schedule_freshness(
     verified = parse_stamp(state.episodes_verified_at)
     if state.consecutive_not_found >= MISSING_SHOW_404_THRESHOLD:
         return "unavailable"
-    if state.last_attempt_successful is False or state.episodes_error:
+    if (
+        state.last_attempt_successful is False
+        or state.episodes_error
+        or state.unconfirmed_episode_ids
+    ):
         return "stale" if state.has_successful_value else "unavailable"
     if verified is None:
         return "unverified"
@@ -200,6 +274,7 @@ def summarize(
                 counts["episodes_week"] += 1
             if recent_start <= day <= today and has_aired(episode, now, zone):
                 counts["episodes_recent"] += 1
+        for episode in actionable_episodes(state):
             if (stamp := episode_stamp(episode)) is not None and stamp > now:
                 candidate = (
                     stamp,

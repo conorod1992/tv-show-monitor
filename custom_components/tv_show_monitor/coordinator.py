@@ -43,12 +43,14 @@ from .const import (
 )
 from .repairs import async_create_missing_show_issue, async_delete_missing_show_issue
 from .schedule import (
-    bounded_episodes,
+    actionable_episodes,
     episode_list_error,
     episode_stamp,
     has_aired,
     has_upcoming_episodes,
     local_date,
+    parse_stamp,
+    reconcile_episode_cache,
     schedule_freshness,
     summarize,
 )
@@ -104,11 +106,9 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         self._cancel_day_listener: Callable[[], None] | None = None
         self._cancel_config_listener: Callable[[], None] | None = None
         self._airing_listeners: dict[int, Callable[[], None]] = {}
+        self._initial_schedule_ready = False
         self._startup_events_ready = True
         self._cancel_started_listener: Callable[[], None] | None = None
-        self._startup_events: dict[
-            tuple[str, int, str], tuple[ConfiguredShow, LastKnownState, EpisodeInfo]
-        ] = {}
 
     async def _async_setup(self) -> None:
         """Restore valid state and prune deliberately removed shows."""
@@ -153,34 +153,20 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                                 self.hass, self._entry_id, show
                             )
         self._ensure_day_listener()
-        for show in self.shows:
-            self._fire_episode_today_if_due(show)
-            self._catch_up_episode_airing_if_due(show)
-            self._schedule_airing_event(show)
         await self._async_save()
 
     @callback
     def _handle_homeassistant_started(self, _event: object) -> None:
-        """Deliver restored/startup episode notifications after automations attach."""
+        """Check the reconciled schedule after automations attach."""
         if self._closed:
             return
         self._cancel_started_listener = None
         self._startup_events_ready = True
+        if not self._initial_schedule_ready:
+            return
         changed = False
-        for (event_type, _show_id, key), (
-            show,
-            state,
-            episode,
-        ) in self._startup_events.items():
-            changed = (
-                self._emit_episode_event(show, state, episode, key, event_type)
-                or changed
-            )
-        self._startup_events.clear()
         for show in self.shows:
-            changed = self._fire_episode_today_if_due(show) or changed
-            changed = self._catch_up_episode_airing_if_due(show) or changed
-            self._schedule_airing_event(show)
+            changed |= self._check_episode_events(show)
         if changed:
             self.hass.async_create_task(self._async_save())
 
@@ -189,6 +175,10 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         async with self._refresh_lock:
             if not self._closed:
                 await self._async_refresh_due_shows()
+                if not self._initial_schedule_ready and not self._closed:
+                    self._initial_schedule_ready = True
+                    for show in self.shows:
+                        self._check_episode_events(show)
                 await self._async_save()
         return {
             show.tvmaze_id: ShowUpdateResult(
@@ -305,12 +295,13 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                     last_error="Unexpected refresh error",
                 )
             else:
+                refreshed_at = datetime.now(UTC)
                 async_delete_missing_show_issue(
                     self.hass, self._entry_id, show.tvmaze_id
                 )
                 if previous.has_successful_value:
                     change_type = _schedule_change_type(
-                        previous.episode, schedule.next_episode, now, self.zone
+                        previous.episode, schedule.next_episode, refreshed_at, self.zone
                     )
                     if change_type is not None:
                         self.hass.bus.async_fire(
@@ -346,16 +337,8 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 airing_key = _episode_airing_key(schedule.next_episode)
                 list_error = episode_list_error(schedule)
                 verified = schedule.episode_list is not None and list_error is None
-                episodes = latest.episodes
-                if verified and schedule.episode_list is not None:
-                    episodes = schedule.episode_list
-                elif schedule.next_episode is not None:
-                    # Keep secondary episodes and accept an embedded correction.
-                    by_id = {episode.episode_id: episode for episode in episodes}
-                    by_id[schedule.next_episode.episode_id] = schedule.next_episode
-                    episodes = tuple(by_id.values())
-                episodes, truncated = bounded_episodes(
-                    episodes, datetime.now(UTC), self.zone
+                episodes, truncated, unconfirmed = reconcile_episode_cache(
+                    latest, schedule, refreshed_at, self.zone, verified=verified
                 )
                 delivered = dict.fromkeys(latest.delivered_events)
                 if latest.episode_today_fired_key:
@@ -383,12 +366,17 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                     schedule_time=schedule.schedule_time,
                     summary=schedule.summary,
                     episodes=episodes,
-                    episodes_verified_at=datetime.now(UTC).isoformat()
+                    episodes_verified_at=refreshed_at.isoformat()
                     if verified
                     else latest.episodes_verified_at,
                     episodes_error=list_error,
-                    episodes_truncated=truncated
-                    or (not verified and latest.episodes_truncated),
+                    episodes_truncated=truncated,
+                    unconfirmed_episode_ids=unconfirmed,
+                    airings_tracked_from=(
+                        latest.airings_tracked_from
+                        if latest.has_successful_value
+                        else refreshed_at.isoformat()
+                    ),
                     delivered_events=tuple(delivered)[-MAX_EVENT_KEYS:],
                     episode_today_fired_key=(
                         latest.episode_today_fired_key
@@ -401,12 +389,15 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                         else None
                     ),
                 )
-                self._fire_episode_today_if_due(show)
-                # Newly discovered broadcasts can already be airing by the time
-                # the request finishes. Apply the same bounded catch-up used
-                # after an integration restart.
-                self._catch_up_episode_airing_if_due(show)
-                self._schedule_airing_event(show)
+            if self._initial_schedule_ready:
+                self._check_episode_events(show)
+
+    def _check_episode_events(self, show: ConfiguredShow) -> bool:
+        """Apply the latest evidence to delivery and the outstanding timer."""
+        changed = self._fire_episode_today_if_due(show)
+        changed |= self._catch_up_episode_airing_if_due(show)
+        self._schedule_airing_event(show)
+        return changed
 
     def _ensure_day_listener(self) -> None:
         """Check for episode-day transitions at local midnight."""
@@ -438,8 +429,9 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         if self._closed:
             return
         changed = False
-        for show in self.shows:
-            changed = self._fire_episode_today_if_due(show) or changed
+        if self._initial_schedule_ready:
+            for show in self.shows:
+                changed |= self._fire_episode_today_if_due(show)
         # days_until is derived from the local date even without an API refresh.
         self.async_update_listeners()
         if changed:
@@ -452,7 +444,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             return False
         today = dt_util.now().astimezone(self.zone).date()
         changed = False
-        for episode in _event_episodes(state):
+        for episode in actionable_episodes(state):
             key = _episode_today_key(episode, self.hass.config.time_zone)
             if key is not None and local_date(episode, self.zone) == today:
                 changed |= self._emit_episode_event(
@@ -468,12 +460,14 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         if state is None:
             return False
         now = now or datetime.now(UTC)
+        tracked_from = parse_stamp(state.airings_tracked_from)
         changed = False
-        for episode in _event_episodes(state):
+        for episode in actionable_episodes(state):
             airing = episode_stamp(episode)
             if (
                 airing is not None
                 and now - AIRING_EVENT_CATCH_UP_WINDOW <= airing <= now
+                and (tracked_from is None or airing > tracked_from)
             ):
                 key = _episode_airing_key(episode)
                 if key is not None:
@@ -495,7 +489,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         airing = min(
             (
                 stamp
-                for episode in _event_episodes(state)
+                for episode in actionable_episodes(state)
                 if (stamp := episode_stamp(episode)) is not None and stamp > now
             ),
             default=None,
@@ -510,10 +504,11 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             return
 
         @callback
-        def _handle_airing(fired_at: datetime) -> None:
+        def _handle_airing(_scheduled_at: datetime) -> None:
             if self._closed:
                 return
-            fired_at = fired_at.astimezone(UTC)
+            # Core may supply the scheduled instant even when dispatch was delayed.
+            fired_at = datetime.now(UTC)
             self._airing_listeners.pop(show.tvmaze_id, None)
             changed = self._fire_due_reminders(show, deadline, fired_at)
             if airing is not None and airing <= fired_at:
@@ -540,7 +535,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         ):
             return
         delivered = set(state.delivered_events)
-        for episode in _event_episodes(state):
+        for episode in actionable_episodes(state):
             stamp = episode_stamp(episode)
             if stamp is None or stamp <= now:
                 continue
@@ -574,7 +569,9 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         key: str,
         event_type: str,
     ) -> bool:
-        """Retain due events across startup and deduplicate by episode and time."""
+        """Deduplicate by episode and time once automations have attached."""
+        if not self._startup_events_ready:
+            return False
         current = self._states[show.tvmaze_id]
         today = event_type == EVENT_EPISODE_TODAY
         legacy_key = (
@@ -585,14 +582,6 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         delivery_key = f"{event_type}:{key}"
         if legacy_key == key or delivery_key in current.delivered_events:
             return False
-        if not self._startup_events_ready:
-            self._startup_events[event_type, show.tvmaze_id, key] = (
-                show,
-                state,
-                episode,
-            )
-            return False
-
         self.hass.bus.async_fire(event_type, _episode_event_data(show, state, episode))
         current = _with_delivered_event(current, delivery_key)
         if (
@@ -612,7 +601,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         state = self._states.get(show.tvmaze_id)
         if state is None:
             return
-        for episode in _event_episodes(state):
+        for episode in actionable_episodes(state):
             if _episode_airing_key(episode) == key and self._emit_episode_event(
                 show, state, episode, key, EVENT_EPISODE_AIRING
             ):
@@ -627,7 +616,6 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         await super().async_shutdown()
         for task in self._show_refresh_tasks:
             task.cancel()
-        self._startup_events.clear()
         if self._cancel_started_listener is not None:
             self._cancel_started_listener()
             self._cancel_started_listener = None
@@ -741,13 +729,6 @@ def _episode_airing_key(episode: EpisodeInfo | None) -> str | None:
     if episode is None or episode_stamp(episode) is None:
         return None
     return f"{episode.episode_id}:{episode.air_stamp}"
-
-
-def _event_episodes(state: LastKnownState) -> tuple[EpisodeInfo, ...]:
-    episodes = {episode.episode_id: episode for episode in state.episodes}
-    if state.episode is not None:
-        episodes.setdefault(state.episode.episode_id, state.episode)
-    return tuple(episodes.values())
 
 
 def _with_delivered_event(state: LastKnownState, key: str) -> LastKnownState:

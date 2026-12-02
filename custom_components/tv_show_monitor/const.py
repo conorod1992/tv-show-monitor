@@ -153,6 +153,8 @@ class LastKnownState:
     episodes_truncated: bool = False
     delivered_events: tuple[str, ...] = ()
     summary: str | None = None
+    unconfirmed_episode_ids: tuple[int, ...] = ()
+    airings_tracked_from: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a serialisable representation."""
@@ -164,6 +166,7 @@ class LastKnownState:
         value["schedule_days"] = list(self.schedule_days)
         value["episodes"] = [episode.as_dict() for episode in self.episodes]
         value["delivered_events"] = list(self.delivered_events)
+        value["unconfirmed_episode_ids"] = list(self.unconfirmed_episode_ids)
         return value
 
     @classmethod
@@ -211,6 +214,15 @@ class LastKnownState:
                 if isinstance(key, str)
             ),
             summary=_optional_str(value.get("summary")),
+            unconfirmed_episode_ids=tuple(
+                episode_id
+                for episode_id in _bounded_list(
+                    value.get("unconfirmed_episode_ids"),
+                    MAX_UPCOMING_EPISODES + MAX_RECENT_EPISODES,
+                )
+                if type(episode_id) is int and episode_id > 0
+            ),
+            airings_tracked_from=_optional_str(value.get("airings_tracked_from")),
         )
 
 

@@ -151,9 +151,10 @@ recently aired count, and shows awaiting a schedule can be enabled on the device
 - Recent means episodes known to have aired today or on the preceding six local
   dates. An episode with a date but no reliable time counts as aired once that
   local date has passed.
-- The next timestamp and next show represent the earliest known future timestamp.
-  Date-only episodes still count toward the date windows. Same-time ties use the
-  lowest TVmaze show ID.
+- The next timestamp and next show represent the earliest eligible future airtime.
+  Stale dates can still appear in the viewer and date counts. An episode whose
+  schedule was contradicted, or whose show is unavailable, cannot supply the
+  next-airing timestamp. Same-time ties use the lowest TVmaze show ID.
 - A show awaits a schedule if TVmaze lists it as running and its verified list
   contains no upcoming date. Episode counts include usable cached dates after a
   failed refresh and can be partial. Check the outdated count or diagnostics
@@ -215,6 +216,12 @@ Both episode events include:
 
 Delivery markers are persisted so normal refreshes and Home Assistant restarts do
 not repeat an event that has already fired for the same scheduled episode.
+On startup, events use the schedule after the first refresh attempt. A temporary
+API failure preserves uncontradicted cached dates. An episode withdrawn from the
+schedule, or a show made unavailable after repeated not-found responses, stops
+driving episode events. For shows already followed, an eligible airing missed
+by up to six hours can still trigger. Adding a show imports its recent history
+for display and queries. Exact airing events begin with subsequent airings.
 
 ### Status changed
 
