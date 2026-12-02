@@ -18,6 +18,7 @@ from .api import ShowSearchCandidate, TVMazeClient, TVMazeError
 from .compat import vol
 from .const import (
     CONF_POLL_INTERVAL,
+    CONF_REMINDER_LEADS,
     CONF_SHOW_NAMES,
     CONF_SHOWS,
     DEFAULT_POLL_INTERVAL_HOURS,
@@ -26,6 +27,7 @@ from .const import (
     MAX_SHOWS,
     MIN_POLL_INTERVAL_HOURS,
     NAME,
+    REMINDER_LEADS,
     ConfiguredShow,
 )
 
@@ -169,7 +171,7 @@ class TVShowMonitorOptionsFlow(OptionsFlowWithReload):
         menu_options = ["add_show"]
         if current:
             menu_options.extend(["remove_show", "change_match"])
-        menu_options.append("poll_interval")
+        menu_options.extend(("poll_interval", "reminders"))
         return self.async_show_menu(
             step_id="init",
             menu_options=menu_options,
@@ -357,6 +359,37 @@ class TVShowMonitorOptionsFlow(OptionsFlowWithReload):
             errors=errors,
         )
 
+    async def async_step_reminders(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Select advance intervals for the automation event."""
+        if user_input is not None:
+            return self.async_create_entry(
+                data={
+                    **self.config_entry.options,
+                    CONF_REMINDER_LEADS: user_input[CONF_REMINDER_LEADS],
+                }
+            )
+        return self.async_show_form(
+            step_id="reminders",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_REMINDER_LEADS,
+                        default=self.config_entry.options.get(CONF_REMINDER_LEADS, []),
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            multiple=True,
+                            options=[
+                                selector.SelectOptionDict(value=value, label=label)
+                                for value, label in REMINDER_LEADS.items()
+                            ],
+                        )
+                    ),
+                }
+            ),
+        )
+
     def _finish_add(self, candidate: ShowSearchCandidate) -> ConfigFlowResult:
         current = _entry_shows(self.config_entry)
         if len(current) >= MAX_SHOWS:
@@ -399,6 +432,7 @@ class TVShowMonitorOptionsFlow(OptionsFlowWithReload):
     ) -> ConfigFlowResult:
         return self.async_create_entry(
             data={
+                **self.config_entry.options,
                 CONF_SHOWS: [show.as_dict() for show in shows],
                 CONF_POLL_INTERVAL: interval
                 if interval is not None

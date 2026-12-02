@@ -9,9 +9,11 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 
+from .assist import ScheduleAPI
 from .const import (
     CONF_POLL_INTERVAL,
     CONF_SHOWS,
@@ -24,6 +26,7 @@ from .const import (
 )
 from .coordinator import TVShowMonitorCoordinator
 from .frontend import async_register_frontend, async_unregister_frontend
+from .query import SERVICE_QUERY, async_register_query_action
 from .rate_limited_api import RateLimitedTVMazeClient
 from .repairs import async_delete_missing_show_issue
 from .websocket_api import async_register_websocket_api
@@ -66,6 +69,11 @@ async def async_setup_entry(
     entry.runtime_data = TVShowMonitorRuntimeData(coordinator)
     await coordinator.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(
+        llm.async_register_api(hass, ScheduleAPI(hass, DOMAIN, coordinator))
+    )
+    async_register_query_action(hass, coordinator)
+    entry.async_on_unload(lambda: hass.services.async_remove(DOMAIN, SERVICE_QUERY))
     return True
 
 

@@ -28,6 +28,19 @@ EVENT_SCHEDULE_CHANGED = f"{DOMAIN}_schedule_changed"
 EVENT_EPISODE_TODAY = f"{DOMAIN}_episode_today"
 EVENT_EPISODE_AIRING = f"{DOMAIN}_episode_airing"
 EVENT_STATUS_CHANGED = f"{DOMAIN}_status_changed"
+EVENT_EPISODE_REMINDER = f"{DOMAIN}_episode_reminder"
+CONF_REMINDER_LEADS = "reminder_leads"
+REMINDER_LEADS = {
+    "5": "5 minutes",
+    "15": "15 minutes",
+    "30": "30 minutes",
+    "60": "1 hour",
+    "120": "2 hours",
+    "360": "6 hours",
+    "1440": "1 day",
+    "2880": "2 days",
+    "10080": "1 week",
+}
 AGGREGATE_ID_PREFIX = f"{DOMAIN}_schedule_"
 RECENT_DAYS = 7
 MAX_UPCOMING_EPISODES = 128

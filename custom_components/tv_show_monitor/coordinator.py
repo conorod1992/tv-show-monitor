@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import cached_property
@@ -23,14 +23,17 @@ from homeassistant.util import dt as dt_util
 
 from .api import TVMazeClient, TVMazeError, TVMazeNotFoundError
 from .const import (
+    CONF_REMINDER_LEADS,
     DOMAIN,
     ENDED_RECHECK_DAYS,
     EVENT_EPISODE_AIRING,
+    EVENT_EPISODE_REMINDER,
     EVENT_EPISODE_TODAY,
     EVENT_SCHEDULE_CHANGED,
     EVENT_STATUS_CHANGED,
     MAX_EVENT_KEYS,
     MISSING_SHOW_404_THRESHOLD,
+    REMINDER_LEADS,
     STORAGE_KEY_PREFIX,
     STORAGE_VERSION,
     ConfiguredShow,
@@ -45,12 +48,14 @@ from .schedule import (
     has_aired,
     local_date,
     parse_stamp,
+    schedule_freshness,
     summarize,
 )
 
 _LOGGER = logging.getLogger(__name__)
 MAX_CONCURRENT_REQUESTS = 5
 AIRING_EVENT_CATCH_UP_WINDOW = timedelta(hours=6)
+REMINDER_TIMER_GRACE = timedelta(minutes=2)
 UTC_ZONE = ZoneInfo("UTC")
 
 
@@ -89,6 +94,12 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         self._show_refresh_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
         self.zone = ZoneInfo(hass.config.time_zone)
+        selected_leads = config_entry.options.get(CONF_REMINDER_LEADS, [])
+        self._reminder_leads = (
+            tuple(int(lead) for lead in REMINDER_LEADS if lead in selected_leads)
+            if isinstance(selected_leads, list)
+            else ()
+        )
         self._cancel_day_listener: Callable[[], None] | None = None
         self._airing_listeners: dict[int, Callable[[], None]] = {}
         self._startup_events_ready = True
@@ -164,6 +175,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         for show in self.shows:
             changed = self._fire_episode_today_if_due(show) or changed
             changed = self._catch_up_episode_airing_if_due(show) or changed
+            self._schedule_airing_event(show)
         if changed:
             self.hass.async_create_task(self._async_save())
 
@@ -210,6 +222,11 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             self.zone,
             self.update_interval or timedelta(hours=24),
         )
+
+    @property
+    def active(self) -> bool:
+        """Return whether this cache belongs to the current loaded coordinator."""
+        return not self._closed and self.data is not None
 
     @callback
     def async_update_listeners(self) -> None:
@@ -465,23 +482,70 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             ),
             default=None,
         )
-        if airing is None:
+        deadline = min(
+            (due for due, _, _, _ in self._reminder_deadlines(state, now) if due > now),
+            default=airing,
+        )
+        if airing is not None and deadline is not None:
+            deadline = min(airing, deadline)
+        if deadline is None:
             return
 
         @callback
         def _handle_airing(fired_at: datetime) -> None:
             if self._closed:
                 return
+            fired_at = fired_at.astimezone(UTC)
             self._airing_listeners.pop(show.tvmaze_id, None)
-            changed = self._catch_up_episode_airing_if_due(show, fired_at)
+            changed = self._fire_due_reminders(show, deadline, fired_at)
+            if airing is not None and airing <= fired_at:
+                changed |= self._catch_up_episode_airing_if_due(show, fired_at)
+                self.async_update_listeners()
             self._schedule_airing_event(show, fired_at)
-            self.async_update_listeners()
             if changed:
                 self.hass.async_create_task(self._async_save())
 
         self._airing_listeners[show.tvmaze_id] = async_track_point_in_time(
-            self.hass, _handle_airing, airing
+            self.hass, _handle_airing, deadline
         )
+
+    def _reminder_deadlines(
+        self, state: LastKnownState, now: datetime
+    ) -> Iterator[tuple[datetime, EpisodeInfo, int, str]]:
+        """Yield reminders based on verified absolute timestamps only."""
+        if (
+            not self._reminder_leads
+            or not self._startup_events_ready
+            or self.update_interval is None
+            or schedule_freshness(state, now, self.update_interval) != "fresh"
+        ):
+            return
+        delivered = set(state.delivered_events)
+        for episode in _event_episodes(state):
+            stamp = parse_stamp(episode.air_stamp)
+            if stamp is None or stamp <= now:
+                continue
+            for lead in self._reminder_leads:
+                key = f"{EVENT_EPISODE_REMINDER}:{episode.episode_id}:{stamp.isoformat()}:{lead}"
+                if key not in delivered:
+                    yield stamp - timedelta(minutes=lead), episode, lead, key
+
+    def _fire_due_reminders(
+        self, show: ConfiguredShow, deadline: datetime, now: datetime
+    ) -> bool:
+        """Allow small timer delays while running, with no startup catch-up."""
+        state = self._states[show.tvmaze_id]
+        changed = False
+        for due, episode, lead, key in self._reminder_deadlines(state, now):
+            if max(deadline, now - REMINDER_TIMER_GRACE) <= due <= now:
+                self.hass.bus.async_fire(
+                    EVENT_EPISODE_REMINDER,
+                    {**_episode_event_data(show, state, episode), "lead_minutes": lead},
+                )
+                state = _with_delivered_event(state, key)
+                changed = True
+        self._states[show.tvmaze_id] = state
+        return changed
 
     def _emit_episode_event(
         self,
@@ -511,12 +575,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             return False
 
         self.hass.bus.async_fire(event_type, _episode_event_data(show, state, episode))
-        current = replace(
-            current,
-            delivered_events=(*current.delivered_events, delivery_key)[
-                -MAX_EVENT_KEYS:
-            ],
-        )
+        current = _with_delivered_event(current, delivery_key)
         if (
             current.episode is not None
             and current.episode.episode_id == episode.episode_id
@@ -664,6 +723,12 @@ def _event_episodes(state: LastKnownState) -> tuple[EpisodeInfo, ...]:
     if state.episode is not None:
         episodes.setdefault(state.episode.episode_id, state.episode)
     return tuple(episodes.values())
+
+
+def _with_delivered_event(state: LastKnownState, key: str) -> LastKnownState:
+    return replace(
+        state, delivered_events=(*state.delivered_events, key)[-MAX_EVENT_KEYS:]
+    )
 
 
 def _episode_event_data(

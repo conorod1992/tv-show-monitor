@@ -256,8 +256,59 @@ These blueprints are **examples to import separately**, not files that HACS
 automatically installs into Home Assistant's blueprint directory. Notifications
 are delivered by the selected Home Assistant notify entity; the integration
 itself does not send them. Existing setups with only legacy `notify.*` actions
-and no notify entity can use the event examples above instead. The airing
-event is emitted at the known broadcast timestamp, **not in advance**.
+and no notify entity can use the event examples above instead. The airing event
+is emitted at the known broadcast timestamp. Advance notifications use the
+separate reminder event.
+
+### Advance reminders
+
+1. In **Settings → Devices & services → TV Show Monitor → Configure → Advance
+   reminders**, select one or more timings from 5 minutes to 1 week.
+2. Import [TV Show Monitor – Advance reminder](blueprints/automation/tv_show_monitor_advance_reminder.yaml)
+   through **Settings → Automations & scenes → Blueprints → Import blueprint**.
+   Paste the blueprint's GitHub URL, then create an automation and choose a
+   notify entity, an optional show name, and a reminder timing.
+
+You can also use a native event trigger on `tv_show_monitor_episode_reminder`
+and filter by `tvmaze_show_id` and `lead_minutes`. The event includes the same
+show, episode and timestamp fields as the airing event. Timings are elapsed
+durations, so a one-day lead means 24 hours even on a clock-change weekend.
+Each episode and timing fires once for a given timestamp. A rescheduled airing
+can trigger a new reminder if the new deadline is still ahead. Reminders require
+fresh verified schedules and exact timestamps. Missed reminders during downtime,
+reload or a data outage are skipped.
+
+## Assist and automation queries
+
+In the settings for a conversation agent that supports Home Assistant LLM APIs,
+select **TV Show Monitor** under **Control Home Assistant**. Expose the per-show
+sensors you want the agent to read under **Settings → Voice assistants → Expose**.
+The tool reads the cache and follows the agent's entity exposure and user
+permissions. Extended OpenAI Conversation can use the tool when the installed
+version supports selecting native Home Assistant APIs.
+
+Try “What airs tonight?”, “What episodes are coming in the next 14 days?” or
+“When is the next episode of Severance?” Tonight covers 18:00 to midnight in Home
+Assistant's timezone and includes only episodes with exact times. Today covers
+the whole local date. Recent episodes and recently ended shows use up to seven
+local dates. Results distinguish exact and date-only schedules and report cache
+coverage.
+
+The same query is available as the response action
+`tv_show_monitor.query_schedule` in automations, scripts and **Developer tools →
+Actions**. It uses the caller's entity read permissions.
+
+```yaml
+action: tv_show_monitor.query_schedule
+data:
+  period: upcoming
+  days: 14
+  limit: 10
+response_variable: schedule
+```
+
+In subsequent steps, `schedule.results` contains the rows and
+`schedule.coverage` counts followed shows by freshness.
 
 ## Polling and error preservation
 

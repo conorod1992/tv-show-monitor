@@ -188,6 +188,7 @@ async def test_options_start_with_management_menu(hass, severance):
         "remove_show",
         "change_match",
         "poll_interval",
+        "reminders",
     ]
 
 
@@ -275,7 +276,7 @@ async def test_can_remove_last_show_and_empty_menu_hides_invalid_actions(
     hass.config_entries.async_update_entry(entry, options=result["data"])
     result = await hass.config_entries.options.async_init(entry.entry_id)
     assert result["type"] is FlowResultType.MENU
-    assert result["menu_options"] == ["add_show", "poll_interval"]
+    assert result["menu_options"] == ["add_show", "poll_interval", "reminders"]
 
 
 async def test_change_match_replaces_only_selected_show(hass, severance):
@@ -338,6 +339,32 @@ async def test_poll_interval_change_never_searches_tvmaze(hass, severance):
     assert result["data"][CONF_POLL_INTERVAL] == 48
     assert result["data"][CONF_SHOWS] == [severance.as_dict()]
     search.assert_not_awaited()
+
+
+async def test_reminder_options_are_preserved_by_poll_interval_edits(hass, severance):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SHOWS: [severance.as_dict()]})
+    entry.add_to_hass(hass)
+    with patch.object(
+        hass.config_entries, "async_reload", AsyncMock(return_value=True)
+    ):
+        menu = await hass.config_entries.options.async_init(entry.entry_id)
+        form = await hass.config_entries.options.async_configure(
+            menu["flow_id"], {"next_step_id": "reminders"}
+        )
+        assert form["step_id"] == "reminders"
+        result = await hass.config_entries.options.async_configure(
+            menu["flow_id"], {"reminder_leads": ["15", "1440"]}
+        )
+        assert result["type"] is FlowResultType.CREATE_ENTRY
+        menu = await hass.config_entries.options.async_init(entry.entry_id)
+        await hass.config_entries.options.async_configure(
+            menu["flow_id"], {"next_step_id": "poll_interval"}
+        )
+        result = await hass.config_entries.options.async_configure(
+            menu["flow_id"], {CONF_POLL_INTERVAL: 48}
+        )
+    assert result["data"]["reminder_leads"] == ["15", "1440"]
+    assert result["data"][CONF_SHOWS] == [severance.as_dict()]
 
 
 async def test_poll_interval_invalid_step(hass, severance):

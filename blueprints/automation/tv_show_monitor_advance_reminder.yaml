@@ -1,0 +1,67 @@
+blueprint:
+  name: TV Show Monitor - Advance reminder
+  description: >-
+    Send a notification before a followed episode airs. First select reminder
+    timings in TV Show Monitor's integration options.
+  domain: automation
+  input:
+    notify_entity:
+      name: Notify entity
+      selector:
+        entity:
+          filter:
+            - domain: notify
+    lead_minutes:
+      name: Lead time
+      description: Choose the same timing in TV Show Monitor's integration options.
+      default: "0"
+      selector:
+        select:
+          options:
+            - {label: All enabled timings, value: "0"}
+            - {label: 5 minutes, value: "5"}
+            - {label: 15 minutes, value: "15"}
+            - {label: 30 minutes, value: "30"}
+            - {label: 1 hour, value: "60"}
+            - {label: 2 hours, value: "120"}
+            - {label: 6 hours, value: "360"}
+            - {label: 1 day, value: "1440"}
+            - {label: 2 days, value: "2880"}
+            - {label: 1 week, value: "10080"}
+    show_filter:
+      name: Show name
+      description: Enter the exact show name or leave blank for all followed shows.
+      default: ""
+      selector:
+        text: {}
+
+variables:
+  selected_show: !input show_filter
+  selected_lead: !input lead_minutes
+
+triggers:
+  - trigger: event
+    event_type: tv_show_monitor_episode_reminder
+
+conditions:
+  - condition: template
+    value_template: >-
+      {{ (not (selected_show | trim) or
+          (trigger.event.data.show_name | lower) == (selected_show | trim | lower))
+         and (selected_lead | int == 0 or
+          trigger.event.data.lead_minutes == (selected_lead | int)) }}
+
+actions:
+  - action: notify.send_message
+    target:
+      entity_id: !input notify_entity
+    data:
+      title: TV Show Monitor
+      message: >-
+        {{ trigger.event.data.show_name }}:
+        {{ trigger.event.data.episode_code or 'New episode' }}
+        {% if trigger.event.data.episode_name %} — {{ trigger.event.data.episode_name }}{% endif %}
+        airs at {{ as_local(as_datetime(trigger.event.data.air_stamp)).strftime('%H:%M on %d %b') }}.
+
+mode: queued
+max: 25

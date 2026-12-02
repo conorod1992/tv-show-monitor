@@ -30,6 +30,10 @@ _BlueprintLoader.add_constructor("!input", _input)
             "tv_show_monitor_schedule_alerts.yaml",
             {"tv_show_monitor_schedule_changed", "tv_show_monitor_status_changed"},
         ),
+        (
+            "tv_show_monitor_advance_reminder.yaml",
+            {"tv_show_monitor_episode_reminder"},
+        ),
     ],
 )
 def test_blueprints_parse_and_use_supported_event_contracts(

@@ -1,5 +1,8 @@
 homeassistant==2026.6.0
 home-assistant-frontend==20260527.4
+# Home Assistant 2026.6 conversation platform requirements for native tool tests.
+hassil==3.5.0
+home-assistant-intents==2026.6.1
 pytest>=8.3.5
 pytest-asyncio>=0.25.3
 pytest-cov>=6.0.0

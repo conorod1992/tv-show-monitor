@@ -42,7 +42,8 @@
           "add_show": "Add show",
           "remove_show": "Remove show",
           "change_match": "Change TVmaze match",
-          "poll_interval": "Polling interval"
+          "poll_interval": "Polling interval",
+          "reminders": "Advance reminders"
         }
       },
       "add_show": {
@@ -96,6 +97,13 @@
         "data_description": {
           "poll_interval_hours": "Hours between checks. The minimum is 24 hours and values use 24-hour steps."
         }
+      },
+      "reminders": {
+        "title": "Advance reminders",
+        "description": "Choose when to trigger automation events before episodes with a verified airing time. Leave all timings unselected to disable reminders.",
+        "data": {
+          "reminder_leads": "Lead times"
+        }
       }
     },
     "error": {
@@ -145,6 +153,34 @@
     "show_missing": {
       "title": "TVmaze can no longer find {show_name}",
       "description": "TV Show Monitor has received at least three not-found responses for {show_name} (TVmaze ID {tvmaze_id}). The sensor has been marked unavailable so old schedule data is not presented as current. Open the integration's Configure menu and either use Change TVmaze match to select the show again or remove it if it should no longer be monitored. The existing last-good data is retained and the warning clears automatically if this TVmaze ID starts working again."
+    }
+  },
+  "services": {
+    "query_schedule": {
+      "name": "Query TV show schedule",
+      "description": "Read the cached schedule for followed TV shows.",
+      "fields": {
+        "period": {
+          "name": "Period",
+          "description": "Choose the date window or show status to query."
+        },
+        "days": {
+          "name": "Days",
+          "description": "Upcoming supports 1 to 30 local dates. Recent and ended support 1 to 7."
+        },
+        "show": {
+          "name": "Show name",
+          "description": "Optional exact title, ignoring case."
+        },
+        "show_id": {
+          "name": "TVmaze show ID",
+          "description": "Optional alternative to the title for shows with the same name."
+        },
+        "limit": {
+          "name": "Result limit",
+          "description": "Return at most this many rows, up to 25."
+        }
+      }
     }
   }
 }
