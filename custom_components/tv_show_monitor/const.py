@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from typing import Any
 
@@ -28,6 +28,11 @@ EVENT_SCHEDULE_CHANGED = f"{DOMAIN}_schedule_changed"
 EVENT_EPISODE_TODAY = f"{DOMAIN}_episode_today"
 EVENT_EPISODE_AIRING = f"{DOMAIN}_episode_airing"
 EVENT_STATUS_CHANGED = f"{DOMAIN}_status_changed"
+AGGREGATE_ID_PREFIX = f"{DOMAIN}_schedule_"
+RECENT_DAYS = 7
+MAX_UPCOMING_EPISODES = 128
+MAX_RECENT_EPISODES = 64
+MAX_EVENT_KEYS = 768
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +108,8 @@ class ShowScheduleInfo:
     web_channel_name: str | None = None
     schedule_days: tuple[str, ...] = ()
     schedule_time: str | None = None
+    episode_list: tuple[EpisodeInfo, ...] | None = None
+    episode_list_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,15 +133,22 @@ class LastKnownState:
     schedule_time: str | None = None
     episode_today_fired_key: str | None = None
     episode_airing_fired_key: str | None = None
+    episodes: tuple[EpisodeInfo, ...] = ()
+    episodes_verified_at: str | None = None
+    episodes_error: str | None = None
+    episodes_truncated: bool = False
+    delivered_events: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """Return a serialisable representation."""
-        value = asdict(self)
+        value = {field.name: getattr(self, field.name) for field in fields(self)}
         value["episode"] = self.episode.as_dict() if self.episode else None
         value["previous_episode"] = (
             self.previous_episode.as_dict() if self.previous_episode else None
         )
         value["schedule_days"] = list(self.schedule_days)
+        value["episodes"] = [episode.as_dict() for episode in self.episodes]
+        value["delivered_events"] = list(self.delivered_events)
         return value
 
     @classmethod
@@ -172,6 +186,15 @@ class LastKnownState:
             episode_airing_fired_key=_optional_str(
                 value.get("episode_airing_fired_key")
             ),
+            episodes=_stored_episodes(value.get("episodes")),
+            episodes_verified_at=_optional_str(value.get("episodes_verified_at")),
+            episodes_error=_optional_str(value.get("episodes_error")),
+            episodes_truncated=value.get("episodes_truncated") is True,
+            delivered_events=tuple(
+                key
+                for key in _bounded_list(value.get("delivered_events"), MAX_EVENT_KEYS)
+                if isinstance(key, str)
+            ),
         )
 
 
@@ -186,6 +209,23 @@ class ShowUpdateResult:
 def utc_now_iso() -> str:
     """Return an ISO timestamp in UTC for persistent diagnostics."""
     return datetime.now(UTC).isoformat()
+
+
+def _bounded_list(value: Any, limit: int) -> list[Any]:
+    return value[:limit] if isinstance(value, list) else []
+
+
+def _stored_episodes(value: Any) -> tuple[EpisodeInfo, ...]:
+    episodes = []
+    for raw_episode in _bounded_list(
+        value, MAX_UPCOMING_EPISODES + MAX_RECENT_EPISODES
+    ):
+        if isinstance(raw_episode, dict):
+            try:
+                episodes.append(EpisodeInfo.from_dict(raw_episode))
+            except KeyError, TypeError, ValueError:
+                continue
+    return tuple(episodes)
 
 
 def _optional_int(value: Any) -> int | None:

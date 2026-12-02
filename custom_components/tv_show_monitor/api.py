@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
+from datetime import date
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -17,6 +18,7 @@ from .const import (
     EpisodeInfo,
     ShowScheduleInfo,
 )
+from .schedule import parse_stamp
 
 _LOGGER = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 15
@@ -136,6 +138,12 @@ class TVMazeClient:
             embedded = {}
         if not isinstance(embedded, dict):
             raise TVMazeResponseError("Invalid embedded episode data")
+        links = payload.get("_links")
+        if isinstance(links, dict) and any(
+            links.get(key) and embedded.get(key) is None
+            for key in ("nextepisode", "previousepisode")
+        ):
+            raise TVMazeResponseError("Show response omitted linked episode data")
 
         schedule_days, schedule_time = _show_schedule(payload)
         return ShowScheduleInfo(
@@ -153,6 +161,43 @@ class TVMazeClient:
     async def async_get_next_episode(self, tvmaze_id: int) -> EpisodeInfo | None:
         """Return the next episode, retained for callers that only need that value."""
         return (await self.async_get_show_schedule(tvmaze_id)).next_episode
+
+    async def _async_get_episode_list(self, tvmaze_id: int) -> tuple[EpisodeInfo, ...]:
+        """Return the dated episodes, including specials, from a complete response."""
+        payload = await self._async_get(
+            f"/shows/{tvmaze_id}/episodes", params={"specials": "1"}
+        )
+        if not isinstance(payload, list):
+            raise TVMazeResponseError("Unexpected episode list response")
+        episode_ids: set[int] = set()
+        episodes: list[EpisodeInfo] = []
+        for item in payload:
+            if not isinstance(item, dict):
+                raise TVMazeResponseError("Invalid entry in episode list")
+            episode_id = item.get("id")
+            if (
+                type(episode_id) is not int
+                or episode_id <= 0
+                or episode_id in episode_ids
+            ):
+                raise TVMazeResponseError(
+                    "Invalid or repeated episode ID in episode list"
+                )
+            episode_ids.add(episode_id)
+            if "airdate" not in item:
+                raise TVMazeResponseError("Episode list entry omitted its air date")
+            if item["airdate"] in (None, "") and item.get("airstamp") in (None, ""):
+                continue
+            episode = _parse_episode(item)
+            if episode is not None:
+                try:
+                    date.fromisoformat(episode.air_date)
+                except ValueError as err:
+                    raise TVMazeResponseError("Invalid date in episode list") from err
+                if episode.air_stamp and parse_stamp(episode.air_stamp) is None:
+                    raise TVMazeResponseError("Invalid timestamp in episode list")
+                episodes.append(episode)
+        return tuple(episodes)
 
     async def _async_get(self, path: str, *, params: dict[str, str | list[str]]) -> Any:
         for attempt in range(MAX_RETRIES + 1):

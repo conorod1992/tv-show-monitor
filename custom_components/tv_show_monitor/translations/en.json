@@ -114,6 +114,30 @@
     "sensor": {
       "next_episode": {
         "name": "Next Episode"
+      },
+      "next_airing": {
+        "name": "Next episode airing"
+      },
+      "next_show": {
+        "name": "Next show airing"
+      },
+      "episodes_today": {
+        "name": "Episodes airing today"
+      },
+      "episodes_week": {
+        "name": "Episodes airing in the next seven days"
+      },
+      "episodes_recent": {
+        "name": "Recently aired episodes"
+      },
+      "shows_followed": {
+        "name": "Followed shows"
+      },
+      "shows_awaiting": {
+        "name": "Shows awaiting a schedule"
+      },
+      "shows_stale": {
+        "name": "Shows with outdated schedule data"
       }
     }
   },

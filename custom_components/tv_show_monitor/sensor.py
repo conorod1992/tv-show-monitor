@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorEntityDescription,
+)
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from . import TVShowMonitorConfigEntry
-from .const import MISSING_SHOW_404_THRESHOLD, NO_NEXT_EPISODE, EpisodeInfo
+from .const import (
+    AGGREGATE_ID_PREFIX,
+    DOMAIN,
+    MISSING_SHOW_404_THRESHOLD,
+    NAME,
+    NO_NEXT_EPISODE,
+    EpisodeInfo,
+)
+from .coordinator import TVShowMonitorCoordinator
 from .entity import TVShowMonitorEntity
 
 
@@ -19,11 +33,70 @@ async def async_setup_entry(
     entry: TVShowMonitorConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Create one sensor for every configured show."""
+    """Create the per-show sensors and the integration schedule device."""
     coordinator = entry.runtime_data.coordinator
     async_add_entities(
         TVShowNextEpisodeSensor(coordinator, show) for show in coordinator.shows
     )
+    async_add_entities(
+        TVShowScheduleSensor(coordinator, entry.entry_id, description)
+        for description in SCHEDULE_SENSORS
+    )
+
+
+SCHEDULE_SENSORS = (
+    SensorEntityDescription(
+        key="next_airing",
+        translation_key="next_airing",
+        device_class=SensorDeviceClass.TIMESTAMP,
+    ),
+    SensorEntityDescription(
+        key="next_show",
+        translation_key="next_show",
+        entity_registry_enabled_default=False,
+    ),
+    SensorEntityDescription(key="episodes_today", translation_key="episodes_today"),
+    SensorEntityDescription(key="episodes_week", translation_key="episodes_week"),
+    SensorEntityDescription(
+        key="episodes_recent",
+        translation_key="episodes_recent",
+        entity_registry_enabled_default=False,
+    ),
+    SensorEntityDescription(key="shows_followed", translation_key="shows_followed"),
+    SensorEntityDescription(
+        key="shows_awaiting",
+        translation_key="shows_awaiting",
+        entity_registry_enabled_default=False,
+    ),
+    SensorEntityDescription(key="shows_stale", translation_key="shows_stale"),
+)
+
+
+class TVShowScheduleSensor(CoordinatorEntity[TVShowMonitorCoordinator], SensorEntity):
+    """A scalar sensor backed by the integration-wide cached schedule."""
+
+    _attr_has_entity_name = True
+
+    def __init__(
+        self,
+        coordinator: TVShowMonitorCoordinator,
+        entry_id: str,
+        description: SensorEntityDescription,
+    ) -> None:
+        super().__init__(coordinator)
+        self.entity_description = description
+        self._attr_unique_id = f"{AGGREGATE_ID_PREFIX}{entry_id}_{description.key}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, f"schedule:{entry_id}")},
+            name=NAME,
+            manufacturer="TVmaze",
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
+    @property
+    def native_value(self) -> datetime | str | int | None:
+        """Return the scalar value; a missing timestamp is unknown."""
+        return self.coordinator.aggregate_values[self.entity_description.key]
 
 
 class TVShowNextEpisodeSensor(TVShowMonitorEntity, SensorEntity):

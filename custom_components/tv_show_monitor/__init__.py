@@ -121,18 +121,18 @@ async def _async_remove_obsolete_registry_entries(
     ):
         if entity_entry.platform != DOMAIN:
             continue
-        tvmaze_id = entity_entry.unique_id.removeprefix(f"{DOMAIN}_").removesuffix(
-            "_next_episode"
-        )
+        unique_id = entity_entry.unique_id
+        if not (
+            unique_id.startswith(f"{DOMAIN}_") and unique_id.endswith("_next_episode")
+        ):
+            continue
+        tvmaze_id = unique_id[len(DOMAIN) + 1 : -len("_next_episode")]
+        if not tvmaze_id.isdecimal():
+            continue
         if tvmaze_id not in active_ids:
             device_id = entity_entry.device_id
             entity_registry.async_remove(entity_entry.entity_id)
-            try:
-                missing_show_id = int(tvmaze_id)
-            except ValueError:
-                pass
-            else:
-                async_delete_missing_show_issue(hass, entry.entry_id, missing_show_id)
+            async_delete_missing_show_issue(hass, entry.entry_id, int(tvmaze_id))
             if device_id and not er.async_entries_for_device(
                 entity_registry, device_id, include_disabled_entities=True
             ):

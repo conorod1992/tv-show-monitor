@@ -112,6 +112,34 @@ Template example:
 {{ states('sensor.severance_next_episode') }}
 ```
 
+### Integration schedule sensors
+
+The **TV Show Monitor** device has a native timestamp for the next known exact
+airing, counts for today and the next seven days, a followed-show count, and a
+count of shows without fresh verified schedule data. The next show's name,
+recently aired count, and shows awaiting a schedule can be enabled on the device.
+
+- Today and the seven-day window include episodes that have already aired today.
+  The seven-day window runs from today through six days from today in Home
+  Assistant's timezone. Simultaneous episodes count individually.
+- Recent means episodes known to have aired today or on the preceding six local
+  dates. An episode with a date but no reliable time counts as aired once that
+  local date has passed.
+- The next timestamp and next show represent the earliest known future timestamp.
+  Date-only episodes still count toward the date windows. Same-time ties use the
+  lowest TVmaze show ID.
+- A show awaits a schedule if TVmaze lists it as running and its verified list
+  contains no upcoming date. Episode counts include usable cached dates after a
+  failed refresh and can be partial. Check the outdated count or diagnostics
+  for coverage. A count is unknown if shows exist and none has usable data.
+
+The existing per-show sensor still reports the TVmaze next episode and its
+published date. The expanded schedule uses the absolute timestamp to calculate
+Home Assistant-local dates when available. It keeps up to 128 upcoming and
+64 recent episodes per show, including specials, outside Recorder attributes.
+The expanded cache advances locally at airtime and midnight. The per-show
+sensor gets its next pointer from the next successful TVmaze refresh.
+
 ## Attributes
 
 When available, each sensor exposes:
@@ -239,9 +267,13 @@ updates request a coordinated refresh.
 
 Shows are fetched independently with a small concurrency limit to avoid request
 bursts while preventing one slow request from serialising the entire refresh.
-Each show's single TVmaze request includes its main programme information plus the
-previous and next episode links when TVmaze has them. Transient timeouts, rate
-limits, connection failures, and common server-side failures are retried once.
+Each due show uses two paced TVmaze requests. Show information supplies the
+existing previous and next episode links. The per-show episode list includes
+specials. TVmaze provides no per-show date filter, so the integration discards
+older history after parsing. Both endpoints use TVmaze's one-hour cache.
+Transient timeouts, rate limits, connection failures, and common server-side
+failures are retried once. A failed list or a list that disagrees with the
+embedded episodes leaves the expanded schedule cached and marks it stale.
 
 Shows reported by TVmaze as `Ended` with no future episode are normally skipped once
 a successful ended-state result has been stored. They are rechecked every 30 days so
