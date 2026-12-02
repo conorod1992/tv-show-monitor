@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass
 from datetime import date
 from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from typing import Any
 
 from aiohttp import ClientError, ClientResponse, ClientSession
@@ -156,6 +157,7 @@ class TVMazeClient:
             web_channel_name=_show_channel_name(payload, "webChannel"),
             schedule_days=schedule_days,
             schedule_time=schedule_time,
+            summary=_plain_summary(payload.get("summary")),
         )
 
     async def async_get_next_episode(self, tvmaze_id: int) -> EpisodeInfo | None:
@@ -286,6 +288,41 @@ def _parse_episode(value: Any) -> EpisodeInfo | None:
         runtime=_optional_int(value, "runtime"),
         url=_optional_str(value, "url"),
     )
+
+
+class _SummaryParser(HTMLParser):
+    """Keep TVmaze description text without carrying markup into Home Assistant."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._ignored = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style"}:
+            self._ignored = True
+        if tag in {"p", "br", "li"}:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style"}:
+            self._ignored = False
+
+    def handle_data(self, data: str) -> None:
+        if not self._ignored:
+            self.parts.append(data)
+
+
+def _plain_summary(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    parser = _SummaryParser()
+    try:
+        parser.feed(value[:16000])
+        parser.close()
+    except AssertionError, ValueError:
+        return None
+    return " ".join("".join(parser.parts).split())[:2500] or None
 
 
 def _retry_delay(response: ClientResponse) -> float:

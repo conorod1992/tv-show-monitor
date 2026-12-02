@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import llm
@@ -29,6 +29,7 @@ from .frontend import async_register_frontend, async_unregister_frontend
 from .query import SERVICE_QUERY, async_register_query_action
 from .rate_limited_api import RateLimitedTVMazeClient
 from .repairs import async_delete_missing_show_issue
+from .schedule_websocket import async_schedule_changed
 from .websocket_api import async_register_websocket_api
 
 _LOGGER = logging.getLogger(__name__)
@@ -74,6 +75,13 @@ async def async_setup_entry(
     )
     async_register_query_action(hass, coordinator)
     entry.async_on_unload(lambda: hass.services.async_remove(DOMAIN, SERVICE_QUERY))
+
+    @callback
+    def publish_schedule() -> None:
+        async_schedule_changed(hass)
+
+    entry.async_on_unload(coordinator.async_add_listener(publish_schedule))
+    entry.async_on_unload(entry.async_on_state_change(publish_schedule))
     return True
 
 
@@ -81,7 +89,10 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: TVShowMonitorConfigEntry
 ) -> bool:
     """Unload a config entry."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        async_schedule_changed(hass)
+    return unloaded
 
 
 async def async_remove_entry(

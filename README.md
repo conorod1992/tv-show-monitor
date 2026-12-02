@@ -42,30 +42,26 @@ valid for an empty monitor.
 
 ## TV Show Monitor viewer
 
-TV Show Monitor includes a simple viewer so you do not need to open Developer Tools
-just to check episode details.
+Open **TV Show Monitor** at `/tv-show-monitor` in your Home Assistant to see today's
+episodes, the next seven local calendar dates, and your followed-show count.
+The overview groups episodes into **Today**, **Upcoming**, and **Recently
+aired**. It also distinguishes shows awaiting a schedule, in development,
+with an undetermined status, or ended. Use the show-name search or the
+**Next 7 days** and **Not scheduled** filters.
 
-The viewer groups followed shows into:
+The viewer groups multiple episodes under the same show within each section.
+Cards show artwork, the episode code and name, the network or streaming
+service, runtime, the local airing time and a countdown when available.
+Cached, unavailable and incomplete schedules have text labels. Administrators
+can request a coordinated update with **Refresh schedule**.
 
-- **Today**;
-- **Coming up**;
-- **Recent**, for episodes that aired today or yesterday;
-- **No episode scheduled**;
-- **Ended**.
-
-Each show card can display the poster, episode code and name, your local airing date
-and time, network or streaming service, runtime, and final-episode details where
-available. The viewer has a client-side show-name search and quick filters for
-**All**, **Next 7 days**, and **Not scheduled**; filtering does not cause extra
-TVmaze requests or modify the set of monitored shows. Next 7 days includes today
-and the following six local calendar days.
-
-Cards also display a short warning when the latest refresh failed or the last
-successful update is unexpectedly old relative to the configured polling cadence.
-Previously cached schedule data remains visible. Ended shows without a future episode
-are exempt from age-only warnings because they are intentionally rechecked less
-often. Click a card, or focus it and press **Enter** or **Space**, to open Home
-Assistant's normal entity details.
+Select a show name to open its details. The dialog includes the TVmaze
+description when available, upcoming and recent episodes, seasons represented
+in the cache, schedule freshness and the last successful check. It links to
+TVmaze and the standard Home Assistant entity details. The integration uses
+the show description from its ordinary refresh and reads the cache when you
+open the dialog. Episode one can be identified as a season opener. Season
+lengths and finales require information beyond the cached episode listings.
 
 Home Assistant administrators also see a **Manage shows** button in the viewer. It
 opens a dedicated dialog that lists the current followed shows, lets you remove a
@@ -86,6 +82,36 @@ in-progress search or removal confirmation.
 The viewer is available as a Home Assistant panel, but it is **hidden from the
 sidebar by default** to avoid adding clutter. Users who want quick access can choose
 to show it in their sidebar.
+
+## Lovelace dashboard card
+
+After TV Show Monitor is set up, edit a dashboard, select **Add card**, and
+choose **TV Show Monitor**. The integration loads the card module automatically.
+If the picker has been open since installation, reload the Home Assistant page.
+The visual editor lets you choose a title, 1–30 days, up to 25 episode rows,
+specific followed shows, artwork, recent episodes and compact spacing.
+Leave the show selection empty to include all followed shows you can read.
+Recent episodes use the spare rows after the upcoming list.
+
+The card uses the same schedule cache as the viewer. Select an episode to
+open the show's Home Assistant entity or use **Open TV Show Monitor** for
+show details. Dashboards configured in YAML can use the same card type.
+
+```yaml
+type: custom:tv-show-monitor-card
+title: This week's TV
+days: 7
+max_episodes: 8
+artwork: true
+recent: true
+compact: false
+# Optional list of TVmaze show IDs
+# show_ids: [216]
+```
+
+In an installation that manages dashboard resources explicitly, the module
+URL is `/tv_show_monitor_frontend/tv-show-monitor-card.js`, with resource type
+**JavaScript module**. The normal integration setup requires no resource entry.
 
 ## Sensor states
 
@@ -277,6 +303,11 @@ Each episode and timing fires once for a given timestamp. A rescheduled airing
 can trigger a new reminder if the new deadline is still ahead. Reminders require
 fresh verified schedules and exact timestamps. Missed reminders during downtime,
 reload or a data outage are skipped.
+
+TVmaze sometimes supplies an airstamp for a release with a blank airtime. TV
+Show Monitor treats those releases as date-only for the schedule, airing events
+and reminders. The existing per-show sensor still exposes the published TVmaze
+fields. [TVmaze's airtime and release-time policy](https://www.tvmaze.com/faq/15/episodes)
 
 ## Assist and automation queries
 

@@ -1,0 +1,11 @@
+{
+  "name": "tv-show-monitor-frontend-tests",
+  "private": true,
+  "scripts": {
+    "test": "node tests/frontend_panel.test.cjs && node --test tests/frontend_browser.test.cjs"
+  },
+  "devDependencies": {
+    "axe-core": "4.11.1",
+    "playwright": "1.65.2"
+  }
+}

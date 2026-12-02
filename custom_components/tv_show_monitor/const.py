@@ -123,6 +123,7 @@ class ShowScheduleInfo:
     schedule_time: str | None = None
     episode_list: tuple[EpisodeInfo, ...] | None = None
     episode_list_error: str | None = None
+    summary: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +152,7 @@ class LastKnownState:
     episodes_error: str | None = None
     episodes_truncated: bool = False
     delivered_events: tuple[str, ...] = ()
+    summary: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a serialisable representation."""
@@ -208,6 +210,7 @@ class LastKnownState:
                 for key in _bounded_list(value.get("delivered_events"), MAX_EVENT_KEYS)
                 if isinstance(key, str)
             ),
+            summary=_optional_str(value.get("summary")),
         )
 
 

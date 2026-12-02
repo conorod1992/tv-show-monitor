@@ -11,7 +11,7 @@ from functools import cached_property
 from zoneinfo import ZoneInfo
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.const import EVENT_CORE_CONFIG_UPDATE, EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import (
     async_track_point_in_time,
@@ -45,9 +45,10 @@ from .repairs import async_create_missing_show_issue, async_delete_missing_show_
 from .schedule import (
     bounded_episodes,
     episode_list_error,
+    episode_stamp,
     has_aired,
+    has_upcoming_episodes,
     local_date,
-    parse_stamp,
     schedule_freshness,
     summarize,
 )
@@ -101,6 +102,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             else ()
         )
         self._cancel_day_listener: Callable[[], None] | None = None
+        self._cancel_config_listener: Callable[[], None] | None = None
         self._airing_listeners: dict[int, Callable[[], None]] = {}
         self._startup_events_ready = True
         self._cancel_started_listener: Callable[[], None] | None = None
@@ -110,6 +112,9 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
 
     async def _async_setup(self) -> None:
         """Restore valid state and prune deliberately removed shows."""
+        self._cancel_config_listener = self.hass.bus.async_listen(
+            EVENT_CORE_CONFIG_UPDATE, self._handle_timezone_change
+        )
         if not self.hass.is_running:
             # Automation triggers are attached on HOMEASSISTANT_STARTED. Do not
             # consume delivery markers while those listeners are still absent.
@@ -202,7 +207,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             async with asyncio.TaskGroup() as group:
                 for show in self.shows:
                     state = self._states.get(show.tvmaze_id, LastKnownState())
-                    if _should_skip_ended_refresh(state, now) or (
+                    if _should_skip_ended_refresh(state, now, self.zone) or (
                         skip_cached and state.has_successful_value
                     ):
                         continue
@@ -376,8 +381,9 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                     web_channel_name=schedule.web_channel_name,
                     schedule_days=schedule.schedule_days,
                     schedule_time=schedule.schedule_time,
+                    summary=schedule.summary,
                     episodes=episodes,
-                    episodes_verified_at=attempt
+                    episodes_verified_at=datetime.now(UTC).isoformat()
                     if verified
                     else latest.episodes_verified_at,
                     episodes_error=list_error,
@@ -413,6 +419,18 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             minute=0,
             second=0,
         )
+
+    @callback
+    def _handle_timezone_change(self, _event: object) -> None:
+        """Realign local-day processing when Home Assistant changes timezone."""
+        if self._closed or self.zone.key == self.hass.config.time_zone:
+            return
+        self.zone = ZoneInfo(self.hass.config.time_zone)
+        if self._cancel_day_listener is not None:
+            self._cancel_day_listener()
+            self._cancel_day_listener = None
+        self._ensure_day_listener()
+        self._handle_local_midnight(dt_util.now())
 
     @callback
     def _handle_local_midnight(self, _now: datetime) -> None:
@@ -452,7 +470,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         now = now or datetime.now(UTC)
         changed = False
         for episode in _event_episodes(state):
-            airing = parse_stamp(episode.air_stamp)
+            airing = episode_stamp(episode)
             if (
                 airing is not None
                 and now - AIRING_EVENT_CATCH_UP_WINDOW <= airing <= now
@@ -478,7 +496,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             (
                 stamp
                 for episode in _event_episodes(state)
-                if (stamp := parse_stamp(episode.air_stamp)) is not None and stamp > now
+                if (stamp := episode_stamp(episode)) is not None and stamp > now
             ),
             default=None,
         )
@@ -517,12 +535,13 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             not self._reminder_leads
             or not self._startup_events_ready
             or self.update_interval is None
-            or schedule_freshness(state, now, self.update_interval) != "fresh"
+            or schedule_freshness(state, now, self.update_interval, self.zone)
+            != "fresh"
         ):
             return
         delivered = set(state.delivered_events)
         for episode in _event_episodes(state):
-            stamp = parse_stamp(episode.air_stamp)
+            stamp = episode_stamp(episode)
             if stamp is None or stamp <= now:
                 continue
             for lead in self._reminder_leads:
@@ -615,6 +634,9 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         if self._cancel_day_listener is not None:
             self._cancel_day_listener()
             self._cancel_day_listener = None
+        if self._cancel_config_listener is not None:
+            self._cancel_config_listener()
+            self._cancel_config_listener = None
         for cancel in self._airing_listeners.values():
             cancel()
         self._airing_listeners.clear()
@@ -642,12 +664,15 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             _LOGGER.error("Unable to persist TV Show Monitor state: %s", err)
 
 
-def _should_skip_ended_refresh(state: LastKnownState, now: datetime) -> bool:
+def _should_skip_ended_refresh(
+    state: LastKnownState, now: datetime, zone: ZoneInfo = UTC_ZONE
+) -> bool:
     """Poll ended shows without upcoming episodes only once every 30 days."""
     if (
         state.show_status != "Ended"
         or state.episode is not None
         or state.episodes_error
+        or has_upcoming_episodes(state, now, zone)
     ):
         return False
     if state.last_successful_update is None:
@@ -713,7 +738,7 @@ def _episode_local_air_date(episode: EpisodeInfo, local_time_zone: str) -> str:
 
 
 def _episode_airing_key(episode: EpisodeInfo | None) -> str | None:
-    if episode is None or parse_stamp(episode.air_stamp) is None:
+    if episode is None or episode_stamp(episode) is None:
         return None
     return f"{episode.episode_id}:{episode.air_stamp}"
 

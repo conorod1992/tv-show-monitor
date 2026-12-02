@@ -24,9 +24,9 @@ from .schedule import (
     awaiting_schedule,
     cached_episodes,
     episode_order,
+    episode_stamp,
     has_aired,
     local_date,
-    parse_stamp,
     schedule_freshness,
 )
 
@@ -151,7 +151,7 @@ def _query(
     truncated = False
     poll_interval = coordinator.update_interval or timedelta(hours=24)
     for show, state in ((result.show, result.state) for result in visible):
-        freshness = schedule_freshness(state, now, poll_interval)
+        freshness = schedule_freshness(state, now, poll_interval, zone)
         coverage[freshness] += 1
         truncated |= state.episodes_truncated
         if freshness == "unavailable" or not state.has_successful_value:
@@ -189,7 +189,7 @@ def _query(
                 period in {"upcoming", "next"} and aired
             ):
                 continue
-            stamp = parse_stamp(episode.air_stamp)
+            stamp = episode_stamp(episode)
             local = stamp.astimezone(zone) if stamp is not None else None
             if period == "tonight" and (local is None or local.hour < 18):
                 continue

@@ -21,7 +21,9 @@ from custom_components.tv_show_monitor.const import (
     CONF_REMINDER_LEADS,
     CONF_SHOWS,
     DOMAIN,
+    EVENT_EPISODE_AIRING,
     EVENT_EPISODE_REMINDER,
+    EVENT_SCHEDULE_CHANGED,
     ShowScheduleInfo,
 )
 from custom_components.tv_show_monitor.query import SERVICE_QUERY, show_entity_id
@@ -35,7 +37,7 @@ async def test_multiple_advance_reminders_use_real_ha_timers(
     special = replace(
         episode, episode_id=999, number=None, episode_type="significant_special"
     )
-    date_only = replace(special, episode_id=1000, air_stamp=None)
+    date_only = replace(special, episode_id=1000, air_time="")
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={CONF_SHOWS: [severance.as_dict()]},
@@ -148,3 +150,58 @@ async def test_llm_discovery_permissions_execution_and_lifecycle(
         assert await hass.config_entries.async_unload(entry.entry_id)
         assert DOMAIN not in {api.id for api in llm.async_get_apis(hass)}
         assert not hass.services.has_service(DOMAIN, SERVICE_QUERY)
+
+
+async def test_reschedule_replaces_deadlines_and_cancels_missing_secondary_episode(
+    hass,
+    freezer,
+    severance,
+    episode,
+):
+    start = datetime(2026, 10, 12, 19, tzinfo=UTC)
+    freezer.move_to(start)
+    special = replace(
+        episode,
+        episode_id=999,
+        number=None,
+        air_stamp=(start + timedelta(minutes=45)).isoformat(),
+    )
+    rescheduled = replace(
+        episode, air_stamp=(start + timedelta(minutes=70)).isoformat()
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_SHOWS: [severance.as_dict()]},
+        options={CONF_REMINDER_LEADS: ["30"]},
+    )
+    entry.add_to_hass(hass)
+    client = AsyncMock()
+    client.async_get_show_schedule.side_effect = [
+        ShowScheduleInfo("Running", episode, None, episode_list=(special, episode)),
+        ShowScheduleInfo("Running", rescheduled, None, episode_list=(rescheduled,)),
+    ]
+    reminders = async_capture_events(hass, EVENT_EPISODE_REMINDER)
+    airings = async_capture_events(hass, EVENT_EPISODE_AIRING)
+    changes = async_capture_events(hass, EVENT_SCHEDULE_CHANGED)
+
+    async def tick(minutes):
+        freezer.move_to(start + timedelta(minutes=minutes))
+        async_fire_time_changed(hass, datetime.now(UTC))
+        await hass.async_block_till_done()
+
+    with patch(
+        "custom_components.tv_show_monitor.RateLimitedTVMazeClient", return_value=client
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await tick(10)
+        await entry.runtime_data.coordinator.async_refresh()
+        await tick(30)
+        assert reminders == []
+        assert [event.data["change_type"] for event in changes] == ["rescheduled"]
+        await tick(40)
+        assert [event.data["episode_id"] for event in reminders] == [episode.episode_id]
+        await tick(60)
+        assert airings == []
+        await tick(70)
+        assert [event.data["episode_id"] for event in airings] == [episode.episode_id]
+        assert await hass.config_entries.async_unload(entry.entry_id)

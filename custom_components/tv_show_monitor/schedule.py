@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from .const import (
@@ -25,14 +25,25 @@ def parse_stamp(value: str | None) -> datetime | None:
         return None
     try:
         stamp = datetime.fromisoformat(value)
+        return stamp.astimezone(UTC) if stamp.tzinfo is not None else None
+    except ValueError, OverflowError:
+        return None
+
+
+def episode_stamp(episode: EpisodeInfo) -> datetime | None:
+    """TVmaze can supply a placeholder airstamp without an announced airtime."""
+    if not episode.air_time:
+        return None
+    try:
+        time.fromisoformat(episode.air_time)
     except ValueError:
         return None
-    return stamp.astimezone(UTC) if stamp.tzinfo is not None else None
+    return parse_stamp(episode.air_stamp)
 
 
 def local_date(episode: EpisodeInfo, zone: ZoneInfo) -> date | None:
     """Prefer the HA-local date and fall back to the published date."""
-    if (stamp := parse_stamp(episode.air_stamp)) is not None:
+    if (stamp := episode_stamp(episode)) is not None:
         return stamp.astimezone(zone).date()
     try:
         return date.fromisoformat(episode.air_date)
@@ -42,7 +53,7 @@ def local_date(episode: EpisodeInfo, zone: ZoneInfo) -> date | None:
 
 def has_aired(episode: EpisodeInfo, now: datetime, zone: ZoneInfo) -> bool:
     """Date-only episodes remain scheduled for the entire local day."""
-    if (stamp := parse_stamp(episode.air_stamp)) is not None:
+    if (stamp := episode_stamp(episode)) is not None:
         return stamp <= now
     day = local_date(episode, zone)
     return day is not None and day < now.astimezone(zone).date()
@@ -52,7 +63,7 @@ def episode_order(episode: EpisodeInfo, zone: ZoneInfo) -> tuple[date, datetime,
     """Sort simultaneous releases by stable ID and date-only entries last."""
     return (
         local_date(episode, zone) or date.max,
-        parse_stamp(episode.air_stamp) or datetime.max.replace(tzinfo=UTC),
+        episode_stamp(episode) or datetime.max.replace(tzinfo=UTC),
         episode.episode_id,
     )
 
@@ -102,13 +113,14 @@ def episode_list_error(schedule: ShowScheduleInfo) -> str | None:
             entry is None
             or entry.air_date != pointer.air_date
             or parse_stamp(entry.air_stamp) != parse_stamp(pointer.air_stamp)
+            or episode_stamp(entry) != episode_stamp(pointer)
         ):
             return "TVmaze episode list and show schedule disagree"
     return None
 
 
 def schedule_freshness(
-    state: LastKnownState, now: datetime, poll_interval: timedelta
+    state: LastKnownState, now: datetime, poll_interval: timedelta, zone: ZoneInfo
 ) -> str:
     """Classify failed, outdated, unverified and verified data consistently."""
     verified = parse_stamp(state.episodes_verified_at)
@@ -120,10 +132,20 @@ def schedule_freshness(
         return "unverified"
     interval = (
         max(poll_interval, timedelta(days=ENDED_RECHECK_DAYS))
-        if state.show_status == "Ended" and state.episode is None
+        if state.show_status == "Ended"
+        and state.episode is None
+        and not has_upcoming_episodes(state, now, zone)
         else poll_interval
     )
     return "stale" if now - verified > interval + timedelta(hours=1) else "fresh"
+
+
+def has_upcoming_episodes(state: LastKnownState, now: datetime, zone: ZoneInfo) -> bool:
+    """Include specials even when TVmaze has no embedded next pointer."""
+    return any(
+        local_date(episode, zone) is not None and not has_aired(episode, now, zone)
+        for episode in cached_episodes(state)
+    )
 
 
 def awaiting_schedule(state: LastKnownState, now: datetime, zone: ZoneInfo) -> bool:
@@ -131,7 +153,7 @@ def awaiting_schedule(state: LastKnownState, now: datetime, zone: ZoneInfo) -> b
     return (
         state.episodes_verified_at is not None
         and state.show_status == "Running"
-        and all(has_aired(episode, now, zone) for episode in cached_episodes(state))
+        and not has_upcoming_episodes(state, now, zone)
     )
 
 
@@ -160,7 +182,7 @@ def summarize(
     available = False
     for show, state in ((result.show, result.state) for result in results):
         counts["shows_followed"] += 1
-        freshness = schedule_freshness(state, now, poll_interval)
+        freshness = schedule_freshness(state, now, poll_interval, zone)
         if freshness != "fresh":
             counts["shows_stale"] += 1
         if not state.has_successful_value or freshness == "unavailable":
@@ -178,7 +200,7 @@ def summarize(
                 counts["episodes_week"] += 1
             if recent_start <= day <= today and has_aired(episode, now, zone):
                 counts["episodes_recent"] += 1
-            if (stamp := parse_stamp(episode.air_stamp)) is not None and stamp > now:
+            if (stamp := episode_stamp(episode)) is not None and stamp > now:
                 candidate = (
                     stamp,
                     show.tvmaze_id,
