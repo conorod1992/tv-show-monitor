@@ -201,6 +201,7 @@ class TVShowMonitorCardEditor extends HTMLElement {
         <label class="checkbox"><input type="checkbox" name="compact"> Compact presentation</label>
       </form>`;
     this._form = this.shadowRoot.querySelector("form");
+    this._config = {};
     this._settings = DEFAULTS;
     this._form.addEventListener("submit", (event) => event.preventDefault());
     this._form.addEventListener("change", (event) => this._change(event.target));
@@ -210,6 +211,7 @@ class TVShowMonitorCardEditor extends HTMLElement {
   }
 
   setConfig(config) {
+    this._config = config;
     this._settings = normalize(config);
     for (const name of ["title", "days", "max_episodes"]) {
       const control = this._form.elements.namedItem(name);
@@ -262,14 +264,16 @@ class TVShowMonitorCardEditor extends HTMLElement {
   }
 
   _change(control) {
-    if (!control.name || !control.validity.valid) return;
+    const name = control.name;
+    if (!Object.hasOwn(DEFAULTS, name) || !control.validity.valid) return;
     let value = control.value;
     if (control.type === "checkbox") value = control.checked;
     if (control.type === "number") value = control.valueAsNumber;
-    if (control.name === "show_ids") value = Array.from(control.selectedOptions, ({ value }) => Number(value));
-    this._settings = normalize({ ...this._settings, [control.name]: value });
+    if (name === "show_ids") value = Array.from(control.selectedOptions, ({ value }) => Number(value));
+    this._settings = normalize({ ...this._settings, [name]: value });
+    this._config = { ...this._config, [name]: this._settings[name] };
     this.dispatchEvent(new CustomEvent("config-changed", {
-      detail: { config: this._settings }, bubbles: true, composed: true,
+      detail: { config: this._config }, bubbles: true, composed: true,
     }));
   }
 }

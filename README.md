@@ -60,7 +60,8 @@ description when available, upcoming and recent episodes, seasons represented
 in the cache, schedule freshness and the last successful check. It links to
 TVmaze and the standard Home Assistant entity details. The integration uses
 the show description from its ordinary refresh and reads the cache when you
-open the dialog. Episode one can be identified as a season opener. Season
+open the dialog. Episode dates and freshness update while the dialog is open.
+Episode one can be identified as a season opener. Season
 lengths and finales require information beyond the cached episode listings.
 
 Home Assistant administrators also see a **Manage shows** button in the viewer. It

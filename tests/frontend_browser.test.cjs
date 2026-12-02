@@ -264,3 +264,74 @@ test("viewer keeps initial rendering bounded for a 50-show library", async (t) =
   await panel.getByRole("searchbox").fill("Sample programme 50");
   assert.equal(await panel.locator(".schedule-tile").count(), 3);
 });
+
+test("editing a card field preserves Lovelace layout, visibility and extension settings", async (t) => {
+  const page = await open(t, "card");
+  const editor = page.locator("tv-show-monitor-card-editor");
+  const config = {
+    type: "custom:tv-show-monitor-card",
+    title: "TV schedule",
+    grid_options: { columns: 8, rows: 4 },
+    visibility: [{ condition: "state", entity: "input_boolean.show_tv", state: "on" }],
+    extension_settings: { keep: ["nested", true] },
+  };
+  await editor.evaluate((element, source) => element.setConfig(source), config);
+  await editor.getByRole("textbox", { name: "Title" }).fill("Evening schedule");
+  assert.deepEqual(await page.evaluate(() => window.edited), { ...config, title: "Evening schedule" });
+});
+
+test("an open show dialog updates its schedule while preserving the description, focus and scroll", async (t) => {
+  const page = await open(t, "admin");
+  const panel = page.locator("tv-show-monitor-panel");
+  const opener = panel.getByRole("button", { name: "Open Severance details" }).first();
+  await opener.waitFor();
+  await page.evaluate(() => {
+    const show = window.snapshot.shows[0];
+    window.snapshot = {
+      ...window.snapshot,
+      shows: [{
+        ...show,
+        episodes: [
+          ...show.episodes,
+          ...Array.from({ length: 18 }, (_, index) => ({
+            ...show.episodes[3],
+            id: 100 + index, name: "Later episode " + index, number: 10 + index,
+            url: "https://www.tvmaze.com/episodes/" + (100 + index),
+          })),
+        ],
+      }, ...window.snapshot.shows.slice(1)],
+    };
+    window.publish(window.snapshot);
+  });
+  await opener.click();
+  const dialog = panel.getByRole("dialog", { name: "Severance" });
+  const description = dialog.getByText("A controlled <em>test</em> description.");
+  await description.waitFor();
+  await dialog.getByText("Verified schedule", { exact: false }).waitFor();
+  const retained = dialog.getByRole("link", { name: /Later episode 5$/ });
+  await retained.evaluate((link) => {
+    const dialog = link.closest("dialog");
+    link.focus({ preventScroll: true });
+    dialog.scrollTop = 180;
+    window.scrollBefore = dialog.scrollTop;
+    window.descriptionBefore = dialog.querySelector("#show-summary");
+  });
+  assert.ok(await page.evaluate(() => window.scrollBefore > 0));
+  await page.evaluate(() => {
+    const show = window.snapshot.shows[0];
+    window.publish({
+      ...window.snapshot,
+      shows: [
+        { ...show, freshness: "stale", episodes: show.episodes.filter(({ id }) => id !== 2) },
+        ...window.snapshot.shows.slice(1),
+      ],
+    });
+  });
+  assert.equal(await dialog.getByRole("link", { name: /Two arrivals/ }).count(), 0);
+  assert.equal(await dialog.getByText("Verified schedule", { exact: false }).count(), 0);
+  await dialog.getByText("Cached schedule may be outdated", { exact: false }).waitFor();
+  assert.equal(await retained.evaluate((link) => link.getRootNode().activeElement === link), true);
+  assert.equal(await dialog.evaluate((element) => element.scrollTop), await page.evaluate(() => window.scrollBefore));
+  assert.equal(await description.evaluate((element) => element === window.descriptionBefore), true);
+  assert.equal(await page.evaluate(() => window.calls.filter((type) => type.endsWith("/show_details")).length), 1);
+});

@@ -32,6 +32,7 @@ class TVShowMonitorPanel extends HTMLElement {
     this._scheduleData = null;
     this._scheduleUnavailable = false;
     this._scheduleLimit = 45;
+    this._showDetail = null;
   }
 
   set hass(value) {
@@ -167,6 +168,7 @@ class TVShowMonitorPanel extends HTMLElement {
 
   _renderContent() {
     if (!this._hass || !this._initialized) return;
+    this._updateShowDetails();
     if (this._scheduleData) {
       this._renderScheduleContent();
       return;
@@ -420,37 +422,21 @@ class TVShowMonitorPanel extends HTMLElement {
     if (!show) return;
     const ui = this._ui;
     const dialog = this.shadowRoot.querySelector("#show-detail-dialog");
-    const zone = this._scheduleData.time_zone;
-    const locale = this._hass.locale?.language || navigator.language;
-    const now = new Date();
-    const today = ui.dateKey(now, zone);
     const image = ui.safeHttps(show.image);
     const link = ui.safeHttps(show.url);
-    const showDate = (stamp) => Number.isFinite(Date.parse(stamp)) ? new Intl.DateTimeFormat(locale, {
-      timeZone: zone, dateStyle: "medium", timeStyle: "short",
-    }).format(new Date(stamp)) : "Unavailable";
-    const episodeList = (label, episodes) => `<section><h3>${label}</h3>
-      ${episodes.length ? `<ul class="detail-episodes">${episodes.map((episode) => {
-        const url = ui.safeHttps(episode.url);
-        const title = ui.escapeHtml(ui.episodeLabel(episode));
-        return `<li><div>${url ? `<a href="${ui.escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${title}</a>` : title}</div>
-          <span>${ui.escapeHtml(ui.formatEpisodeTime(episode, locale, zone))}${episode.runtime ? ` · ${ui.escapeHtml(episode.runtime)} min` : ""}</span></li>`;
-      }).join("")}</ul>` : '<p class="muted">No known episodes in this window.</p>'}</section>`;
-    const upcoming = show.episodes.filter((episode) => !ui.isAired(episode, today, now));
-    const recent = show.episodes.filter((episode) => ui.isAired(episode, today, now)).reverse();
-    const seasons = [...new Set(show.episodes.map((episode) => episode.season).filter(Number.isInteger))].sort((a, b) => a - b);
+    const detail = { showId: show.id, entityId: show.entity_id, markup: null };
+    this._showDetail = detail;
     dialog.innerHTML = `<div class="show-detail-header">
       ${image ? `<img src="${ui.escapeHtml(image)}" alt="">` : ""}
       <div><h2 id="show-detail-title">${ui.escapeHtml(show.name)}</h2>
-        <p>${ui.escapeHtml([show.status, show.web_channel || show.network].filter(Boolean).join(" · ") || "Status undetermined")}</p>
-        ${seasons.length ? `<p>Seasons in this schedule ${seasons.join(", ")}</p>` : ""}
+        <p id="show-detail-status"></p>
+        <p id="show-detail-seasons" hidden></p>
       </div>
       <button id="close-show-detail" type="button" autofocus>Close</button>
     </div>
     <p id="show-summary" role="status">Loading description…</p>
-    <p class="muted">${ui.escapeHtml(ui.freshnessLabel(show.freshness) || "Verified schedule")} · Last successful check ${ui.escapeHtml(showDate(show.last_successful_update))}</p>
-    ${episodeList("Upcoming episodes", upcoming)}
-    ${episodeList("Recently aired episodes", recent)}
+    <p id="show-detail-freshness" class="muted" role="status"></p>
+    <div id="show-detail-schedule"></div>
     <div class="show-detail-actions">
       ${link ? `<a href="${ui.escapeHtml(link)}" target="_blank" rel="noopener noreferrer">TVmaze</a>` : ""}
       ${this._hass.states?.[show.entity_id] ? '<button id="show-entity-info" type="button">Home Assistant entity</button>' : ""}
@@ -459,25 +445,98 @@ class TVShowMonitorPanel extends HTMLElement {
     dialog.querySelector("#close-show-detail").onclick = () => dialog.close();
     dialog.querySelector("#show-entity-info")?.addEventListener("click", () => {
       dialog.close();
-      ui.openEntityInfo(this, show.entity_id);
+      ui.openEntityInfo(this, detail.entityId);
     });
     dialog.querySelector("#show-detail-manage")?.addEventListener("click", () => {
       dialog.close();
       this._openManage();
     });
     dialog.addEventListener("close", () => {
+      if (this._showDetail !== detail) return;
+      this._showDetail = null;
       if (!this._manageOpen) {
-        if (opener.isConnected) opener.focus();
-        else Array.from(this.shadowRoot.querySelectorAll("[data-focus-key]")).find(
+        const target = opener.isConnected ? opener : Array.from(this.shadowRoot.querySelectorAll("[data-focus-key]")).find(
           (button) => button.dataset.focusKey === opener.dataset.focusKey,
-        )?.focus();
+        ) || this.shadowRoot.querySelector("#viewer-search");
+        target?.focus();
       }
     }, { once: true });
     dialog.showModal();
+    this._updateShowDetails();
     const summary = dialog.querySelector("#show-summary");
     this._hass.callWS({ type: `${DOMAIN}/show_details`, show_id: show.id })
       .then(({ summary: text }) => { summary.textContent = text || "No description available."; })
       .catch(() => { summary.textContent = "Description unavailable."; });
+  }
+
+  _updateShowDetails() {
+    const detail = this._showDetail;
+    if (!detail) return;
+    const dialog = this.shadowRoot.querySelector("#show-detail-dialog");
+    if (!dialog.open) return;
+    const snapshot = this._scheduleUnavailable ? null : this._scheduleData;
+    const show = snapshot?.shows.find(({ id }) => id === detail.showId);
+    if (snapshot && !show) {
+      dialog.close();
+      return;
+    }
+
+    const scrollTop = dialog.scrollTop;
+    const episodeId = this.shadowRoot.activeElement?.dataset.detailEpisodeId;
+    const freshness = dialog.querySelector("#show-detail-freshness");
+    const seasons = dialog.querySelector("#show-detail-seasons");
+    let markup = '<p class="muted">Episode dates will return when the schedule is available.</p>';
+    let freshnessText = "Schedule unavailable";
+    if (show) {
+      const { time_zone: zone } = snapshot;
+      const locale = this._hass.locale?.language || navigator.language;
+      const ui = this._ui;
+      const now = new Date();
+      const today = ui.dateKey(now, zone);
+      const stamp = Date.parse(show.last_successful_update);
+      const checked = Number.isFinite(stamp) ? new Intl.DateTimeFormat(locale, {
+        timeZone: zone, dateStyle: "medium", timeStyle: "short",
+      }).format(stamp) : "Unavailable";
+      freshnessText = `${ui.freshnessLabel(show.freshness) || "Verified schedule"} · Last successful check ${checked}`;
+      detail.entityId = show.entity_id;
+      dialog.querySelector("#show-detail-title").textContent = show.name;
+      dialog.querySelector("#show-detail-status").textContent =
+        [show.status, show.web_channel || show.network].filter(Boolean).join(" · ") || "Status undetermined";
+      const numbers = [...new Set(show.episodes.map((episode) => episode.season).filter(Number.isInteger))].sort((a, b) => a - b);
+      seasons.hidden = !numbers.length;
+      seasons.textContent = numbers.length ? `Seasons in this schedule ${numbers.join(", ")}` : "";
+      const upcoming = show.episodes.filter((episode) => !ui.isAired(episode, today, now));
+      const recent = show.episodes.filter((episode) => ui.isAired(episode, today, now)).reverse();
+      markup = this._detailEpisodeList("Upcoming episodes", upcoming, locale, zone) +
+        this._detailEpisodeList("Recently aired episodes", recent, locale, zone);
+    } else {
+      seasons.hidden = true;
+    }
+    if (freshness.textContent !== freshnessText) freshness.textContent = freshnessText;
+    if (detail.markup !== markup) {
+      const schedule = dialog.querySelector("#show-detail-schedule");
+      schedule.innerHTML = markup;
+      detail.markup = markup;
+      if (episodeId) {
+        const target = schedule.querySelector(`[data-detail-episode-id="${CSS.escape(episodeId)}"]`) ||
+          dialog.querySelector("#close-show-detail");
+        target.focus({ preventScroll: true });
+      }
+    }
+    dialog.scrollTop = scrollTop;
+  }
+
+  _detailEpisodeList(label, episodes, locale, zone) {
+    const ui = this._ui;
+    return `<section><h3>${label}</h3>
+      ${episodes.length ? `<ul class="detail-episodes">${episodes.map((episode) => {
+        const url = ui.safeHttps(episode.url);
+        const title = ui.escapeHtml(ui.episodeLabel(episode));
+        const link = url ? `<a href="${ui.escapeHtml(url)}" data-detail-episode-id="${ui.escapeHtml(episode.id)}"
+          target="_blank" rel="noopener noreferrer">${title}</a>` : title;
+        return `<li><div>${link}</div>
+          <span>${ui.escapeHtml(ui.formatEpisodeTime(episode, locale, zone))}${episode.runtime ? ` · ${ui.escapeHtml(episode.runtime)} min` : ""}</span></li>`;
+      }).join("")}</ul>` : '<p class="muted">No known episodes in this window.</p>'}</section>`;
   }
 
   async _openManage() {
