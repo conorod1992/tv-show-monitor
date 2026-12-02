@@ -6,12 +6,14 @@ import logging
 from dataclasses import dataclass
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import llm
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 
+from .assist import ScheduleAPI
 from .const import (
     CONF_POLL_INTERVAL,
     CONF_SHOWS,
@@ -24,8 +26,10 @@ from .const import (
 )
 from .coordinator import TVShowMonitorCoordinator
 from .frontend import async_register_frontend, async_unregister_frontend
+from .query import SERVICE_QUERY, async_register_query_action
 from .rate_limited_api import RateLimitedTVMazeClient
 from .repairs import async_delete_missing_show_issue
+from .schedule_websocket import async_schedule_changed
 from .websocket_api import async_register_websocket_api
 
 _LOGGER = logging.getLogger(__name__)
@@ -66,6 +70,18 @@ async def async_setup_entry(
     entry.runtime_data = TVShowMonitorRuntimeData(coordinator)
     await coordinator.async_config_entry_first_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_on_unload(
+        llm.async_register_api(hass, ScheduleAPI(hass, DOMAIN, coordinator))
+    )
+    async_register_query_action(hass, coordinator)
+    entry.async_on_unload(lambda: hass.services.async_remove(DOMAIN, SERVICE_QUERY))
+
+    @callback
+    def publish_schedule() -> None:
+        async_schedule_changed(hass)
+
+    entry.async_on_unload(coordinator.async_add_listener(publish_schedule))
+    entry.async_on_unload(entry.async_on_state_change(publish_schedule))
     return True
 
 
@@ -73,7 +89,10 @@ async def async_unload_entry(
     hass: HomeAssistant, entry: TVShowMonitorConfigEntry
 ) -> bool:
     """Unload a config entry."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        async_schedule_changed(hass)
+    return unloaded
 
 
 async def async_remove_entry(
@@ -121,18 +140,18 @@ async def _async_remove_obsolete_registry_entries(
     ):
         if entity_entry.platform != DOMAIN:
             continue
-        tvmaze_id = entity_entry.unique_id.removeprefix(f"{DOMAIN}_").removesuffix(
-            "_next_episode"
-        )
+        unique_id = entity_entry.unique_id
+        if not (
+            unique_id.startswith(f"{DOMAIN}_") and unique_id.endswith("_next_episode")
+        ):
+            continue
+        tvmaze_id = unique_id[len(DOMAIN) + 1 : -len("_next_episode")]
+        if not tvmaze_id.isdecimal():
+            continue
         if tvmaze_id not in active_ids:
             device_id = entity_entry.device_id
             entity_registry.async_remove(entity_entry.entity_id)
-            try:
-                missing_show_id = int(tvmaze_id)
-            except ValueError:
-                pass
-            else:
-                async_delete_missing_show_issue(hass, entry.entry_id, missing_show_id)
+            async_delete_missing_show_issue(hass, entry.entry_id, int(tvmaze_id))
             if device_id and not er.async_entries_for_device(
                 entity_registry, device_id, include_disabled_entities=True
             ):

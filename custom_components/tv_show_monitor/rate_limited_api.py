@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import time
+from dataclasses import replace
 
 from aiohttp import ClientSession
 
-from .api import TVMazeClient
+from .api import TVMazeClient, TVMazeError
 from .const import ShowScheduleInfo
 
 MIN_REQUEST_INTERVAL = 0.5
@@ -24,7 +25,13 @@ class RateLimitedTVMazeClient(TVMazeClient):
     async def async_get_show_schedule(self, tvmaze_id: int) -> ShowScheduleInfo:
         """Wait for a request slot before fetching one show's schedule."""
         await self._async_wait_for_request_slot()
-        return await super().async_get_show_schedule(tvmaze_id)
+        schedule = await super().async_get_show_schedule(tvmaze_id)
+        try:
+            await self._async_wait_for_request_slot()
+            episodes = await self._async_get_episode_list(tvmaze_id)
+        except TVMazeError as err:
+            return replace(schedule, episode_list_error=str(err)[:160])
+        return replace(schedule, episode_list=episodes)
 
     async def _async_wait_for_request_slot(self) -> None:
         """Serialize request starts so TVmaze receives at most two per second."""

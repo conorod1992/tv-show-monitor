@@ -1,0 +1,35 @@
+query_schedule:
+  fields:
+    period:
+      default: upcoming
+      selector:
+        select:
+          options:
+            - today
+            - tonight
+            - upcoming
+            - next
+            - recent
+            - awaiting
+            - ended
+    days:
+      selector:
+        number:
+          min: 1
+          max: 30
+          mode: box
+    show:
+      selector:
+        text:
+    show_id:
+      selector:
+        number:
+          min: 1
+          mode: box
+    limit:
+      default: 12
+      selector:
+        number:
+          min: 1
+          max: 25
+          mode: box

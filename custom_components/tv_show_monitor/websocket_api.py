@@ -26,6 +26,7 @@ from .const import (
     MAX_SHOWS,
     ConfiguredShow,
 )
+from .schedule_websocket import async_register_schedule_commands
 
 _LOGGER = logging.getLogger(__name__)
 _REGISTERED = f"{DOMAIN}_websocket_api_registered"
@@ -47,6 +48,7 @@ def async_register_websocket_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_add)
     websocket_api.async_register_command(hass, websocket_change_match)
     websocket_api.async_register_command(hass, websocket_remove)
+    async_register_schedule_commands(hass)
     hass.data[_REGISTERED] = True
 
 

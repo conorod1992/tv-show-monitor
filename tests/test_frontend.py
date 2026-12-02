@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from custom_components.tv_show_monitor.frontend import (
+    CARD_URL,
     PANEL_URL_PATH,
     async_register_frontend,
     async_unregister_frontend,
@@ -29,6 +30,12 @@ async def test_frontend_panel_starts_hidden_and_can_be_reregistered(hass):
     with (
         patch.object(hass, "http", http),
         patch(
+            "custom_components.tv_show_monitor.frontend.frontend.add_extra_js_url"
+        ) as add_card,
+        patch(
+            "custom_components.tv_show_monitor.frontend.frontend.remove_extra_js_url"
+        ) as remove_card,
+        patch(
             "custom_components.tv_show_monitor.frontend.frontend.async_panel_exists",
             side_effect=panel_exists,
         ),
@@ -47,6 +54,9 @@ async def test_frontend_panel_starts_hidden_and_can_be_reregistered(hass):
         await async_register_frontend(hass)
 
     http.async_register_static_paths.assert_awaited_once()
+    assert add_card.call_count == 2
+    add_card.assert_called_with(hass, CARD_URL)
+    remove_card.assert_called_once_with(hass, CARD_URL)
     assert register.call_count == 2
     remove.assert_called_once_with(hass, PANEL_URL_PATH, warn_if_unknown=False)
     kwargs = register.call_args.kwargs
@@ -61,6 +71,10 @@ async def test_frontend_does_not_remove_panel_it_did_not_register(hass):
     http.async_register_static_paths = AsyncMock()
     with (
         patch.object(hass, "http", http),
+        patch("custom_components.tv_show_monitor.frontend.frontend.add_extra_js_url"),
+        patch(
+            "custom_components.tv_show_monitor.frontend.frontend.remove_extra_js_url"
+        ),
         patch(
             "custom_components.tv_show_monitor.frontend.frontend.async_panel_exists",
             return_value=True,

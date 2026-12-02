@@ -12,8 +12,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: node --check custom_components/tv_show_monitor/frontend/tv-show-monitor-panel.js
-      - run: node tests/frontend_panel.test.cjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm test
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"

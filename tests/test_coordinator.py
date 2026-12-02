@@ -396,12 +396,13 @@ async def test_midnight_notifies_entities_without_fetch(hass, severance, episode
 
 
 async def test_newly_discovered_recent_airing_fires_once(hass, severance, episode):
-    """A newly fetched already-aired episode must not need a restart to emit."""
+    """Keep recent-airing catch-up for a show that was already followed."""
     aired = datetime.now(UTC) - timedelta(minutes=2)
     recent_episode = replace(
         episode, air_date=aired.date().isoformat(), air_stamp=aired.isoformat()
     )
     coordinator = make_coordinator(hass, [severance], [recent_episode, recent_episode])
+    coordinator._states[severance.tvmaze_id] = LastKnownState(has_successful_value=True)
     events = []
     hass.bus.async_listen(EVENT_EPISODE_AIRING, events.append)
 

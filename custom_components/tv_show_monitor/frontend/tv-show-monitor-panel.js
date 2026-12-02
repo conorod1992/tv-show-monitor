@@ -29,6 +29,10 @@ class TVShowMonitorPanel extends HTMLElement {
     this._renderedDate = null;
     this._renderedLocale = null;
     this._renderedTimeZone = null;
+    this._scheduleData = null;
+    this._scheduleUnavailable = false;
+    this._scheduleLimit = 45;
+    this._showDetail = null;
   }
 
   set hass(value) {
@@ -36,6 +40,45 @@ class TVShowMonitorPanel extends HTMLElement {
     if (!this._initialized) this._renderShell();
     if (this._showStatesChanged(value)) this._renderContent();
     this._syncAdminControls();
+    this._connectSchedule();
+  }
+
+  connectedCallback() {
+    this._connectSchedule();
+  }
+
+  disconnectedCallback() {
+    this._scheduleStop?.();
+    this._scheduleStop = null;
+    this._scheduleConnection = null;
+    clearInterval(this._scheduleClock);
+  }
+
+  _connectSchedule() {
+    const connection = this._hass?.connection;
+    if (!this.isConnected || !connection?.subscribeMessage || this._scheduleConnection === connection) return;
+    this._scheduleStop?.();
+    this._scheduleConnection = connection;
+    this._scheduleData = null;
+    this._scheduleUnavailable = false;
+    clearInterval(this._scheduleClock);
+    this._scheduleModule ??= import("./schedule-client.js");
+    this._scheduleModule.then((ui) => {
+      if (!this.isConnected || this._scheduleConnection !== connection) return;
+      this._ui = ui;
+      this._scheduleStop = ui.observeSchedule(connection, (value) => {
+        this._scheduleUnavailable = value.available === false;
+        if (value.available) this._scheduleData = value;
+        this._renderContent();
+      });
+      this._scheduleClock = setInterval(() => {
+        if (!document.hidden && this._scheduleData) this._renderContent();
+      }, 60_000);
+    }).catch(() => {
+      if (this._scheduleConnection !== connection) return;
+      this._scheduleUnavailable = true;
+      this._renderContent();
+    });
   }
 
   _showStatesChanged(hass) {
@@ -81,10 +124,14 @@ class TVShowMonitorPanel extends HTMLElement {
         <header>
           <div class="header-copy">
             <h1>TV Show Monitor</h1>
-            <p>See what is coming up, when it airs, and where to watch it.</p>
           </div>
-          <button id="manage-shows" class="manage-button" type="button" hidden>Manage shows</button>
+          <div class="header-actions">
+            <button id="refresh-schedule" class="manage-button" type="button" hidden>Refresh schedule</button>
+            <button id="manage-shows" class="manage-button" type="button" hidden>Manage shows</button>
+          </div>
         </header>
+        <p id="refresh-feedback" role="status" hidden></p>
+        <dl id="schedule-summary" class="schedule-summary" hidden></dl>
         <div class="viewer-controls" role="group" aria-label="Filter monitored shows">
           <label class="visually-hidden" for="viewer-search">Search monitored shows</label>
           <input id="viewer-search" type="search" autocomplete="off" placeholder="Search followed shows…" aria-label="Search monitored shows">
@@ -97,15 +144,19 @@ class TVShowMonitorPanel extends HTMLElement {
         <div id="content"></div>
       </div>
       <div id="dialog-host"></div>
+      <dialog id="show-detail-dialog" aria-labelledby="show-detail-title"></dialog>
     `;
     this.shadowRoot.querySelector("#manage-shows").addEventListener("click", () => this._openManage());
+    this.shadowRoot.querySelector("#refresh-schedule").addEventListener("click", () => this._refreshSchedule());
     this.shadowRoot.querySelector("#viewer-search").addEventListener("input", (event) => {
       this._viewerQuery = event.target.value;
+      this._scheduleLimit = 45;
       this._renderContent();
     });
     this.shadowRoot.querySelectorAll("[data-view-filter]").forEach((button) => {
       button.addEventListener("click", () => {
         this._viewerFilter = button.dataset.viewFilter;
+        this._scheduleLimit = 45;
         this.shadowRoot.querySelectorAll("[data-view-filter]").forEach((option) => {
           option.setAttribute("aria-pressed", String(option === button));
         });
@@ -117,6 +168,15 @@ class TVShowMonitorPanel extends HTMLElement {
 
   _renderContent() {
     if (!this._hass || !this._initialized) return;
+    this._updateShowDetails();
+    if (this._scheduleData) {
+      this._renderScheduleContent();
+      return;
+    }
+    if (this.isConnected && this._hass.connection?.subscribeMessage && !this._scheduleUnavailable) {
+      this.shadowRoot.querySelector("#content").innerHTML = '<p class="empty" role="status">Loading episode schedules…</p>';
+      return;
+    }
 
     let shows = Object.entries(this._hass.states)
       .filter(([, state]) => state.attributes?.tv_show_monitor_entity === true)
@@ -156,6 +216,7 @@ class TVShowMonitorPanel extends HTMLElement {
 
     const content = this.shadowRoot.querySelector("#content");
     content.innerHTML = `
+      ${this._scheduleUnavailable ? '<p class="schedule-warning">The expanded schedule is unavailable. Showing any dates available from the sensors.</p>' : ""}
       ${shows.length === 0 ? this._emptyState() : ""}
       ${shows.length > 0 && visibleShows.length === 0 ? '<div class="empty">No shows match these filters.</div>' : ""}
       ${this._section("Today", today)}
@@ -215,7 +276,267 @@ class TVShowMonitorPanel extends HTMLElement {
     if (!this._initialized) return;
     const isAdmin = this._hass?.user?.is_admin === true;
     this.shadowRoot.querySelector("#manage-shows").hidden = !isAdmin;
+    const refresh = this.shadowRoot.querySelector("#refresh-schedule");
+    if (refresh) refresh.hidden = !isAdmin || !this._scheduleData;
     if (!isAdmin && this._manageOpen) this._closeManage();
+  }
+
+  async _refreshSchedule() {
+    if (this._hass?.user?.is_admin !== true) return;
+    const button = this.shadowRoot.querySelector("#refresh-schedule");
+    const feedback = this.shadowRoot.querySelector("#refresh-feedback");
+    button.disabled = true;
+    feedback.hidden = false;
+    feedback.textContent = "Refreshing TVmaze schedules…";
+    try {
+      await this._hass.callWS({ type: `${DOMAIN}/refresh` });
+      feedback.textContent = "Schedule refresh requested.";
+    } catch (error) {
+      feedback.textContent = this._errorText(error);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  _renderScheduleContent() {
+    const { shows, time_zone: zone } = this._scheduleData;
+    const ui = this._ui;
+    const locale = this._hass.locale?.language || navigator.language;
+    const now = new Date();
+    const today = ui.dateKey(now, zone);
+    const query = this._viewerQuery.trim().toLocaleLowerCase();
+    const filter = this._viewerFilter;
+    const byId = new Map(shows.map((show) => [show.id, show]));
+    const episodes = shows.flatMap((show) => show.episodes.map((episode) => ({ show, episode })));
+    const byEpisode = (a, b) => ui.compareEpisodes(a.episode, b.episode);
+    const matches = (show) => show.name.toLocaleLowerCase().includes(query);
+    const thisWeek = ({ episode }) => {
+      const days = ui.dayDifference(today, episode.date);
+      return days >= 0 && days < 7;
+    };
+    const visible = episodes.filter(({ show }) => matches(show));
+    const active = this.shadowRoot.activeElement?.dataset.focusKey;
+    const summary = this.shadowRoot.querySelector("#schedule-summary");
+    const allUnavailable = shows.length > 0 && shows.every((show) => show.freshness === "unavailable");
+    const metrics = [
+      [allUnavailable ? "—" : episodes.filter(({ episode }) => episode.date === today).length, "Episodes today"],
+      [allUnavailable ? "—" : episodes.filter(thisWeek).length, "Episodes this week"],
+      [shows.length, "Followed shows"],
+    ].map(([value, name]) => `<div><dt>${name}</dt><dd>${value}</dd></div>`).join("");
+    if (summary.innerHTML !== metrics) summary.innerHTML = metrics;
+    summary.hidden = false;
+
+    let remaining = this._scheduleLimit;
+    let omitted = false;
+    const section = (name, groups) => {
+      if (!groups.length) return "";
+      const shown = groups.slice(0, remaining);
+      remaining -= shown.length;
+      omitted ||= shown.length < groups.length;
+      if (!shown.length) return "";
+      return `<section class="viewer-section"><h2>${name}</h2><div class="grid">${shown.map(
+        ({ show, entries }) => this._scheduleTile(show, entries, name, now, today, locale, zone),
+      ).join("")}</div></section>`;
+    };
+    const grouped = (items) => {
+      const groups = new Map();
+      for (const { show, episode } of items) {
+        if (!groups.has(show.id)) groups.set(show.id, { show, entries: [] });
+        groups.get(show.id).entries.push(episode);
+      }
+      return Array.from(groups.values());
+    };
+    const unscheduled = shows.filter((show) => matches(show) && !show.episodes.some(
+      (episode) => episode.date === today || !ui.isAired(episode, today, now),
+    )).sort((a, b) => a.name.localeCompare(b.name));
+    const statusGroups = new Map([
+      ["Schedule unavailable", (show) => show.freshness === "unavailable"],
+      ["In development", (show) => show.status === "In Development"],
+      ["Status undetermined", (show) => !show.status || show.status === "To Be Determined"],
+      ["Ended", (show) => show.status === "Ended"],
+      ["Awaiting a schedule", () => true],
+    ].map(([label, test]) => [label, { test, groups: [] }]));
+    for (const show of unscheduled) {
+      const category = Array.from(statusGroups.values()).find(({ test }) => test(show));
+      category.groups.push({ show, entries: [] });
+    }
+    const hasStale = this._scheduleUnavailable || shows.some((show) => show.freshness !== "fresh" || show.truncated);
+    const content = this.shadowRoot.querySelector("#content");
+    const relevant = filter === "next7" ? visible.filter(thisWeek) : visible;
+    const timing = filter === "unscheduled" ? "" : [
+      section("Today", grouped(relevant.filter(({ episode }) => episode.date === today).sort(byEpisode))),
+      section("Upcoming", grouped(relevant.filter(({ episode }) => episode.date > today).sort(byEpisode))),
+      filter === "next7" ? "" : section("Recently aired", grouped(visible.filter(
+        ({ episode }) => episode.date < today && ui.dayDifference(episode.date, today) < 7,
+      ).sort((a, b) => byEpisode(b, a)))),
+    ].join("");
+    const lifecycle = filter === "next7" ? "" : Array.from(statusGroups, ([name, { groups }]) => section(name, groups)).join("");
+    content.innerHTML = `
+      ${hasStale ? '<p class="schedule-warning">Some schedules are unavailable, incomplete or cached. Counts use the known dates.</p>' : ""}
+      ${timing}${lifecycle}
+      ${omitted ? '<button id="more-schedule" type="button">Show more</button>' : ""}
+      ${!shows.length ? this._emptyState() : !timing && !lifecycle ? '<p class="empty">No episodes or shows match these filters.</p>' : ""}
+    `;
+    content.querySelectorAll("[data-show-details]").forEach((button) => {
+      button.addEventListener("click", () => this._openShowDetails(byId.get(Number(button.dataset.showDetails)), button));
+    });
+    content.querySelector("#more-schedule")?.addEventListener("click", () => {
+      this._scheduleLimit += 45;
+      this._renderContent();
+      content.querySelector("#more-schedule")?.focus({ preventScroll: true });
+    });
+    if (active) Array.from(content.querySelectorAll("[data-focus-key]")).find(
+      (button) => button.dataset.focusKey === active,
+    )?.focus({ preventScroll: true });
+    this._syncAdminControls();
+  }
+
+  _scheduleTile(show, episodes, group, now, today, locale, zone) {
+    const ui = this._ui;
+    const image = ui.safeHttps(show.image);
+    const channel = show.web_channel || show.network;
+    const freshness = ui.freshnessLabel(show.freshness);
+    const episodeList = episodes.slice(0, 3).map((episode) => {
+      const relative = ui.countdown(episode, now, today, locale);
+      const premiere = episode.number === 1 && episode.type === "regular";
+      return `<li><strong>${ui.escapeHtml(ui.episodeLabel(episode))}</strong>
+        <span>${ui.escapeHtml(ui.formatEpisodeTime(episode, locale, zone))}${episode.runtime ? ` · ${ui.escapeHtml(episode.runtime)} min` : ""}</span>
+        ${premiere ? '<span class="episode-tag">Season opener (episode 1)</span>' : ""}
+        ${relative ? `<span>${ui.escapeHtml(relative)}</span>` : ui.isAired(episode, today, now) ? "<span>Aired</span>" : ""}
+      </li>`;
+    }).join("");
+    return `<article class="card schedule-tile">
+      <div class="poster-wrap">${image ? `<img class="poster" src="${ui.escapeHtml(image)}" alt="" loading="lazy">` : '<div class="poster placeholder" aria-hidden="true">TV</div>'}</div>
+      <div class="content">
+        <button class="show-link" type="button" data-show-details="${show.id}" data-focus-key="${group}:${show.id}"
+          aria-label="Open ${ui.escapeHtml(show.name)} details">${ui.escapeHtml(show.name)}</button>
+        ${channel ? `<div class="detail">${ui.escapeHtml(channel)}</div>` : ""}
+        ${episodeList ? `<ul class="episode-lines">${episodeList}</ul>` : ""}
+        ${episodes.length > 3 ? `<div class="detail">+${episodes.length - 3} episodes in show details</div>` : ""}
+        ${freshness ? `<div class="detail stale-warning">${ui.escapeHtml(freshness)}</div>` : ""}
+      </div>
+    </article>`;
+  }
+
+  _openShowDetails(show, opener) {
+    if (!show) return;
+    const ui = this._ui;
+    const dialog = this.shadowRoot.querySelector("#show-detail-dialog");
+    const image = ui.safeHttps(show.image);
+    const link = ui.safeHttps(show.url);
+    const detail = { showId: show.id, entityId: show.entity_id, markup: null };
+    this._showDetail = detail;
+    dialog.innerHTML = `<div class="show-detail-header">
+      ${image ? `<img src="${ui.escapeHtml(image)}" alt="">` : ""}
+      <div><h2 id="show-detail-title">${ui.escapeHtml(show.name)}</h2>
+        <p id="show-detail-status"></p>
+        <p id="show-detail-seasons" hidden></p>
+      </div>
+      <button id="close-show-detail" type="button" autofocus>Close</button>
+    </div>
+    <p id="show-summary" role="status">Loading description…</p>
+    <p id="show-detail-freshness" class="muted" role="status"></p>
+    <div id="show-detail-schedule"></div>
+    <div class="show-detail-actions">
+      ${link ? `<a href="${ui.escapeHtml(link)}" target="_blank" rel="noopener noreferrer">TVmaze</a>` : ""}
+      ${this._hass.states?.[show.entity_id] ? '<button id="show-entity-info" type="button">Home Assistant entity</button>' : ""}
+      ${this._hass.user?.is_admin === true ? '<button id="show-detail-manage" type="button">Manage shows</button>' : ""}
+    </div>`;
+    dialog.querySelector("#close-show-detail").onclick = () => dialog.close();
+    dialog.querySelector("#show-entity-info")?.addEventListener("click", () => {
+      dialog.close();
+      ui.openEntityInfo(this, detail.entityId);
+    });
+    dialog.querySelector("#show-detail-manage")?.addEventListener("click", () => {
+      dialog.close();
+      this._openManage();
+    });
+    dialog.addEventListener("close", () => {
+      if (this._showDetail !== detail) return;
+      this._showDetail = null;
+      if (!this._manageOpen) {
+        const target = opener.isConnected ? opener : Array.from(this.shadowRoot.querySelectorAll("[data-focus-key]")).find(
+          (button) => button.dataset.focusKey === opener.dataset.focusKey,
+        ) || this.shadowRoot.querySelector("#viewer-search");
+        target?.focus();
+      }
+    }, { once: true });
+    dialog.showModal();
+    this._updateShowDetails();
+    const summary = dialog.querySelector("#show-summary");
+    this._hass.callWS({ type: `${DOMAIN}/show_details`, show_id: show.id })
+      .then(({ summary: text }) => { summary.textContent = text || "No description available."; })
+      .catch(() => { summary.textContent = "Description unavailable."; });
+  }
+
+  _updateShowDetails() {
+    const detail = this._showDetail;
+    if (!detail) return;
+    const dialog = this.shadowRoot.querySelector("#show-detail-dialog");
+    if (!dialog.open) return;
+    const snapshot = this._scheduleUnavailable ? null : this._scheduleData;
+    const show = snapshot?.shows.find(({ id }) => id === detail.showId);
+    if (snapshot && !show) {
+      dialog.close();
+      return;
+    }
+
+    const scrollTop = dialog.scrollTop;
+    const episodeId = this.shadowRoot.activeElement?.dataset.detailEpisodeId;
+    const freshness = dialog.querySelector("#show-detail-freshness");
+    const seasons = dialog.querySelector("#show-detail-seasons");
+    let markup = '<p class="muted">Episode dates will return when the schedule is available.</p>';
+    let freshnessText = "Schedule unavailable";
+    if (show) {
+      const { time_zone: zone } = snapshot;
+      const locale = this._hass.locale?.language || navigator.language;
+      const ui = this._ui;
+      const now = new Date();
+      const today = ui.dateKey(now, zone);
+      const stamp = Date.parse(show.last_successful_update);
+      const checked = Number.isFinite(stamp) ? new Intl.DateTimeFormat(locale, {
+        timeZone: zone, dateStyle: "medium", timeStyle: "short",
+      }).format(stamp) : "Unavailable";
+      freshnessText = `${ui.freshnessLabel(show.freshness) || "Verified schedule"} · Last successful check ${checked}`;
+      detail.entityId = show.entity_id;
+      dialog.querySelector("#show-detail-title").textContent = show.name;
+      dialog.querySelector("#show-detail-status").textContent =
+        [show.status, show.web_channel || show.network].filter(Boolean).join(" · ") || "Status undetermined";
+      const numbers = [...new Set(show.episodes.map((episode) => episode.season).filter(Number.isInteger))].sort((a, b) => a - b);
+      seasons.hidden = !numbers.length;
+      seasons.textContent = numbers.length ? `Seasons in this schedule ${numbers.join(", ")}` : "";
+      const upcoming = show.episodes.filter((episode) => !ui.isAired(episode, today, now));
+      const recent = show.episodes.filter((episode) => ui.isAired(episode, today, now)).reverse();
+      markup = this._detailEpisodeList("Upcoming episodes", upcoming, locale, zone) +
+        this._detailEpisodeList("Recently aired episodes", recent, locale, zone);
+    } else {
+      seasons.hidden = true;
+    }
+    if (freshness.textContent !== freshnessText) freshness.textContent = freshnessText;
+    if (detail.markup !== markup) {
+      const schedule = dialog.querySelector("#show-detail-schedule");
+      schedule.innerHTML = markup;
+      detail.markup = markup;
+      if (episodeId) {
+        const target = schedule.querySelector(`[data-detail-episode-id="${CSS.escape(episodeId)}"]`) ||
+          dialog.querySelector("#close-show-detail");
+        target.focus({ preventScroll: true });
+      }
+    }
+    dialog.scrollTop = scrollTop;
+  }
+
+  _detailEpisodeList(label, episodes, locale, zone) {
+    const ui = this._ui;
+    return `<section><h3>${label}</h3>
+      ${episodes.length ? `<ul class="detail-episodes">${episodes.map((episode) => {
+        const url = ui.safeHttps(episode.url);
+        const title = ui.escapeHtml(ui.episodeLabel(episode));
+        const link = url ? `<a href="${ui.escapeHtml(url)}" data-detail-episode-id="${ui.escapeHtml(episode.id)}"
+          target="_blank" rel="noopener noreferrer">${title}</a>` : title;
+        return `<li><div>${link}</div>
+          <span>${ui.escapeHtml(ui.formatEpisodeTime(episode, locale, zone))}${episode.runtime ? ` · ${ui.escapeHtml(episode.runtime)} min` : ""}</span></li>`;
+      }).join("")}</ul>` : '<p class="muted">No known episodes in this window.</p>'}</section>`;
   }
 
   async _openManage() {
@@ -699,7 +1020,7 @@ class TVShowMonitorPanel extends HTMLElement {
       : attr;
     const when = hasEpisode ? this._friendlyAiring(airing, whenAttr) : "";
     const finalEpisode = show.group === "ended" && attr.final_episode_code
-      ? `Final episode: ${attr.final_episode_code}${attr.final_episode_name ? ` · ${attr.final_episode_name}` : ""}`
+      ? `Last listed episode: ${attr.final_episode_code}${attr.final_episode_name ? ` · ${attr.final_episode_name}` : ""}`
       : "";
     const runtime = recentEpisode ? null : attr.runtime;
     const freshness = this._freshnessWarning(show);
@@ -819,6 +1140,7 @@ class TVShowMonitorPanel extends HTMLElement {
   }
 
   _airingDate(attr) {
+    if (attr.air_time === "" || attr.air_time === null) return null;
     return this._dateFromStamp(attr.air_stamp);
   }
 
@@ -861,6 +1183,38 @@ class TVShowMonitorPanel extends HTMLElement {
   _styles() {
     return `
       :host { display: block; min-height: 100%; background: var(--primary-background-color); color: var(--primary-text-color); }
+      [hidden] { display: none !important; }
+      .header-actions, .show-detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+      .schedule-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0 0 22px; }
+      .schedule-summary div { padding: clamp(8px, 2vw, 18px); border: 1px solid var(--divider-color);
+        border-radius: 12px; background: var(--card-background-color); display: flex; flex-direction: column-reverse; gap: 4px; }
+      .schedule-summary dt { color: var(--secondary-text-color); overflow-wrap: anywhere; }
+      .schedule-summary dd { margin: 0; font-size: clamp(1.35rem, 3vw, 2rem); font-variant-numeric: tabular-nums; font-weight: 650; }
+      .schedule-warning { border-inline-start: 3px solid var(--primary-color); padding-inline-start: 10px; color: var(--primary-text-color); }
+      .card.schedule-tile { cursor: default; }
+      .schedule-tile .content { min-width: 0; }
+      .schedule-tile .show-link { color: var(--primary-text-color); font: inherit; font-weight: 700;
+        background: none; border: 0; text-align: start; padding: 4px 0; min-height: 32px;
+        cursor: pointer; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
+      .episode-lines, .detail-episodes { list-style: none; padding: 0; margin: 8px 0; }
+      .episode-lines li, .detail-episodes li { display: grid; gap: 3px; padding: 7px 0; border-top: 1px solid var(--divider-color); }
+      .episode-lines span, .detail-episodes span { font-size: .9em; color: var(--secondary-text-color); }
+      .episode-lines .episode-tag { color: var(--primary-text-color); font-weight: 600; }
+      #show-detail-dialog { box-sizing: border-box; max-width: min(680px, calc(100vw - 24px));
+        width: 100%; max-height: 88vh; overflow-y: auto; overflow-wrap: anywhere; color: var(--primary-text-color);
+        background: var(--card-background-color); border: 1px solid var(--divider-color);
+        border-radius: 16px; padding: clamp(14px, 3vw, 24px); }
+      #show-detail-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+      .show-detail-header { display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: start; }
+      .show-detail-header img { width: clamp(40px, 15vw, 84px); border-radius: 6px; grid-row: span 2; }
+      .show-detail-header div { grid-column: 2; }
+      .show-detail-header h2 { margin: 0; }
+      .show-detail-header p { margin: 7px 0; color: var(--secondary-text-color); }
+      .show-detail-actions a, .detail-episodes a { color: var(--link-text-color, var(--primary-color)); }
+      #show-detail-dialog button, #more-schedule { font: inherit; color: var(--primary-text-color); background: var(--card-background-color);
+        border: 1px solid var(--divider-color); border-radius: 8px; min-height: 40px; padding: 6px 12px; cursor: pointer; }
+      .show-link:focus-visible, #show-detail-dialog :is(button, a):focus-visible, #more-schedule:focus-visible {
+        outline: 2px solid var(--primary-color); outline-offset: 2px; }
       * { box-sizing: border-box; }
       button, input { font: inherit; }
       button { color: inherit; }
@@ -880,7 +1234,9 @@ class TVShowMonitorPanel extends HTMLElement {
       h1 { margin: 0 0 6px; font-size: 28px; font-weight: 500; }
       header p { margin: 0; color: var(--secondary-text-color); font-size: 15px; }
       .manage-button, .primary-button, .secondary-button, .danger-button, .text-button, .icon-button { border: 0; cursor: pointer; }
-      .manage-button { flex: 0 0 auto; padding: 9px 14px; border-radius: 10px; background: var(--primary-color); color: var(--text-primary-color, #fff); font-weight: 600; }
+      .manage-button { flex: 0 0 auto; min-height: 40px; padding: 9px 14px; border-radius: 10px;
+        background: var(--card-background-color); color: var(--primary-text-color); border: 1px solid var(--divider-color); font-weight: 600; }
+      .manage-button:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
       .manage-button[hidden] { display: none; }
       .viewer-section { margin-top: 28px; }
       .viewer-section h2 { font-size: 18px; font-weight: 500; margin: 0 0 12px; }
@@ -923,7 +1279,7 @@ class TVShowMonitorPanel extends HTMLElement {
       .search-form input { min-width: 0; flex: 1 1 auto; height: 40px; padding: 0 11px; border: 1px solid var(--divider-color); border-radius: 9px; background: var(--primary-background-color); color: var(--primary-text-color); outline: none; }
       .search-form input:focus { border-color: var(--primary-color); box-shadow: 0 0 0 1px var(--primary-color); }
       .primary-button, .secondary-button, .danger-button { flex: 0 0 auto; min-height: 38px; padding: 8px 13px; border-radius: 9px; font-weight: 600; }
-      .primary-button { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+      .primary-button { background: var(--secondary-background-color); color: var(--primary-text-color); border: 1px solid var(--divider-color); }
       .secondary-button { background: var(--secondary-background-color); }
       .danger-button { background: var(--error-color); color: #fff; }
       .text-button { padding: 7px 4px; background: transparent; font-weight: 600; }

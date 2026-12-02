@@ -50,6 +50,10 @@ async def async_get_config_entry_diagnostics(
                 "last_update_attempt": result.state.last_update_attempt,
                 "last_attempt_successful": result.state.last_attempt_successful,
                 "last_error": result.state.last_error,
+                "episode_list_verified_at": result.state.episodes_verified_at,
+                "episode_list_error": result.state.episodes_error,
+                "episode_list_truncated": result.state.episodes_truncated,
+                "cached_episode_count": len(result.state.episodes),
             }
             for result in coordinator.data.values()
         ],

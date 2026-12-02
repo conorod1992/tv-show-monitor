@@ -11,6 +11,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.tv_show_monitor.api import ShowSearchCandidate
 from custom_components.tv_show_monitor.const import (
+    AGGREGATE_ID_PREFIX,
     CONF_POLL_INTERVAL,
     CONF_SHOWS,
     DOMAIN,
@@ -41,6 +42,7 @@ def _entity_ids(hass, entry):
         item.unique_id: item.entity_id
         for item in er.async_entries_for_config_entry(registry, entry.entry_id)
         if item.platform == DOMAIN
+        and not item.unique_id.startswith(AGGREGATE_ID_PREFIX)
     }
 
 
@@ -50,6 +52,7 @@ def _device_ids(hass, entry):
         for device in dr.async_entries_for_config_entry(
             dr.async_get(hass), entry.entry_id
         )
+        if (DOMAIN, f"schedule:{entry.entry_id}") not in device.identifiers
     }
 
 
