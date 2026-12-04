@@ -5,6 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from homeassistant.components import onboarding
+from homeassistant.setup import async_setup_component
+
+from custom_components.tv_show_monitor.const import VERSION
 from custom_components.tv_show_monitor.frontend import (
     CARD_URL,
     PANEL_URL_PATH,
@@ -64,6 +68,8 @@ async def test_frontend_panel_starts_hidden_and_can_be_reregistered(hass):
     assert kwargs["sidebar_default_visible"] is False
     assert kwargs["show_in_sidebar"] is True
     assert kwargs["require_admin"] is False
+    panel_url = kwargs["config"]["_panel_custom"]["module_url"]
+    assert panel_url == f"/tv_show_monitor_frontend/{VERSION}/tv-show-monitor-panel.js"
 
 
 async def test_frontend_does_not_remove_panel_it_did_not_register(hass):
@@ -92,6 +98,35 @@ async def test_frontend_does_not_remove_panel_it_did_not_register(hass):
     http.async_register_static_paths.assert_awaited_once()
     register.assert_not_called()
     remove.assert_not_called()
+
+
+async def test_frontend_serves_versioned_module_graph_and_legacy_urls(
+    hass, hass_client_no_auth, hass_storage
+):
+    """Load new and stable assets through Home Assistant's actual HTTP router."""
+    hass_storage[onboarding.STORAGE_KEY] = {
+        "version": onboarding.STORAGE_VERSION,
+        "data": {"done": list(onboarding.STEPS)},
+    }
+    assert await async_setup_component(hass, "frontend", {})
+    await async_register_frontend(hass)
+    client = await hass_client_no_auth()
+    legacy_base = "/tv_show_monitor_frontend"
+    release_base = f"{legacy_base}/{VERSION}"
+
+    response = await client.get("/")
+    assert response.status == 200
+    assert f"{release_base}/tv-show-monitor-card.js" in await response.text()
+
+    for module in (
+        "tv-show-monitor-card.js",
+        "tv-show-monitor-panel.js",
+        "schedule-client.js",
+    ):
+        legacy = await client.get(f"{legacy_base}/{module}")
+        release = await client.get(f"{release_base}/{module}")
+        assert legacy.status == release.status == 200
+        assert await legacy.read() == await release.read()
 
 
 def _panel_source() -> str:
