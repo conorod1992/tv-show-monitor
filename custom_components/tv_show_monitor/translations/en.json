@@ -236,10 +236,10 @@
   "selector": {
     "show_status": {
       "options": {
-        "In Development": "In development",
-        "Running": "Running",
-        "To Be Determined": "To be determined",
-        "Ended": "Ended (includes cancellations)"
+        "in_development": "In development",
+        "running": "Running",
+        "to_be_determined": "To be determined",
+        "ended": "Ended (includes cancellations)"
       }
     }
   }

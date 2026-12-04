@@ -26,7 +26,7 @@ show_status_changed:
         select:
           translation_key: show_status
           options:
-            - In Development
-            - Running
-            - To Be Determined
-            - Ended
+            - in_development
+            - running
+            - to_be_determined
+            - ended

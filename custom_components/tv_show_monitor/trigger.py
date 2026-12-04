@@ -24,7 +24,7 @@ from .const import (
     EPISODE_STARTS_AIRING,
     NEW_EPISODES_SCHEDULED,
     SHOW_STATUS_CHANGED,
-    SHOW_STATUSES,
+    SHOW_STATUS_OPTIONS,
     SIGNAL_OCCURRENCE,
 )
 
@@ -81,7 +81,7 @@ class ScheduleTrigger(Trigger):
         self, run_action: TriggerActionRunner, did_not_trigger: object = None
     ) -> Callable[[], None]:
         show_filter = set(self._options.get(CONF_SHOWS, []))
-        status_filter = self._options.get(CONF_NEW_STATUS)
+        status_filter = SHOW_STATUS_OPTIONS.get(self._options.get(CONF_NEW_STATUS, ""))
 
         @callback
         def receive(entry_id: str, kind: str, data: dict[str, object]) -> None:
@@ -114,7 +114,7 @@ class ShowStatusChangedTrigger(ScheduleTrigger):
     kind = SHOW_STATUS_CHANGED
     _option_schema: ClassVar[dict[object, object]] = {
         **_SHOW_OPTION,
-        vol.Optional(CONF_NEW_STATUS): vol.In(SHOW_STATUSES),
+        vol.Optional(CONF_NEW_STATUS): vol.In(SHOW_STATUS_OPTIONS),
     }
 
 

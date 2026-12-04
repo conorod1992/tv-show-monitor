@@ -34,7 +34,13 @@ EPISODE_STARTS_AIRING = "episode_starts_airing"
 NEW_EPISODES_SCHEDULED = "new_episodes_scheduled"
 SHOW_STATUS_CHANGED = "show_status_changed"
 OCCURRENCE_TYPES = (EPISODE_STARTS_AIRING, NEW_EPISODES_SCHEDULED, SHOW_STATUS_CHANGED)
-SHOW_STATUSES = ("In Development", "Running", "To Be Determined", "Ended")
+SHOW_STATUS_OPTIONS = {
+    "in_development": "In Development",
+    "running": "Running",
+    "to_be_determined": "To Be Determined",
+    "ended": "Ended",
+}
+SHOW_STATUSES = frozenset(SHOW_STATUS_OPTIONS.values())
 SHOW_DEVICE_MODEL = "TV Show"
 CONF_REMINDER_LEADS = "reminder_leads"
 REMINDER_LEADS = {

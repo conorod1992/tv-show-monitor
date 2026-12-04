@@ -26,7 +26,7 @@ from custom_components.tv_show_monitor.const import (
     CONF_SHOWS,
     DOMAIN,
     OCCURRENCE_TYPES,
-    SHOW_STATUSES,
+    SHOW_STATUS_OPTIONS,
     ShowScheduleInfo,
 )
 
@@ -119,7 +119,7 @@ async def test_schedule_automation_discovery_delivery_and_lifecycle(
         assert keys <= descriptions.keys()
         assert descriptions[f"{DOMAIN}.show_status_changed"]["fields"]["new_status"][
             "selector"
-        ]["select"]["options"] == list(SHOW_STATUSES)
+        ]["select"]["options"] == list(SHOW_STATUS_OPTIONS)
         assert descriptions[f"{DOMAIN}.new_episodes_scheduled"]["fields"]["shows"][
             "selector"
         ]["device"]["multiple"]
@@ -145,7 +145,10 @@ async def test_schedule_automation_discovery_delivery_and_lifecycle(
             == "New status"
         )
         selectors = await async_get_translations(hass, "en", "selector", {DOMAIN})
-        assert "Ended (includes cancellations)" in selectors.values()
+        assert (
+            selectors[f"component.{DOMAIN}.selector.show_status.options.ended"]
+            == "Ended (includes cancellations)"
+        )
         entity_labels = await async_get_translations(hass, "en", "entity", {DOMAIN})
         assert (
             entity_labels[
@@ -177,7 +180,7 @@ async def test_schedule_automation_discovery_delivery_and_lifecycle(
             [
                 {
                     "trigger": f"{DOMAIN}.show_status_changed",
-                    "options": {"shows": [show_device.id], "new_status": "Ended"},
+                    "options": {"shows": [show_device.id], "new_status": "ended"},
                 }
             ],
             on_filtered,
