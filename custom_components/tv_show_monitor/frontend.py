@@ -8,13 +8,14 @@ from homeassistant.components import frontend
 from homeassistant.core import HomeAssistant
 
 from .compat import StaticPathConfig
-from .const import DOMAIN, NAME
+from .const import DOMAIN, NAME, VERSION
 
 PANEL_URL_PATH = "tv-show-monitor"
 PANEL_COMPONENT_NAME = "tv-show-monitor-panel"
 FRONTEND_URL_BASE = "/tv_show_monitor_frontend"
+FRONTEND_RELEASE_URL_BASE = f"{FRONTEND_URL_BASE}/{VERSION}"
 FRONTEND_FILE = "tv-show-monitor-panel.js"
-CARD_URL = f"{FRONTEND_URL_BASE}/tv-show-monitor-card.js"
+CARD_URL = f"{FRONTEND_RELEASE_URL_BASE}/tv-show-monitor-card.js"
 _STATIC_PATH_REGISTERED = f"{DOMAIN}_static_path_registered"
 _PANEL_REGISTERED = f"{DOMAIN}_panel_registered"
 _CARD_REGISTERED = f"{DOMAIN}_card_registered"
@@ -26,11 +27,8 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
         frontend_dir = Path(__file__).parent / "frontend"
         await hass.http.async_register_static_paths(
             [
-                StaticPathConfig(
-                    FRONTEND_URL_BASE,
-                    str(frontend_dir),
-                    cache_headers=False,
-                )
+                StaticPathConfig(url, str(frontend_dir), cache_headers=False)
+                for url in (FRONTEND_RELEASE_URL_BASE, FRONTEND_URL_BASE)
             ]
         )
         hass.data[_STATIC_PATH_REGISTERED] = True
@@ -54,7 +52,7 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
                 "name": PANEL_COMPONENT_NAME,
                 "embed_iframe": False,
                 "trust_external": False,
-                "module_url": f"{FRONTEND_URL_BASE}/{FRONTEND_FILE}",
+                "module_url": f"{FRONTEND_RELEASE_URL_BASE}/{FRONTEND_FILE}",
             }
         },
         require_admin=False,

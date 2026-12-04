@@ -265,6 +265,34 @@ test("viewer keeps initial rendering bounded for a 50-show library", async (t) =
   assert.equal(await panel.locator(".schedule-tile").count(), 3);
 });
 
+test("one episode per show keeps the earliest upcoming row before applying the limit", async (t) => {
+  const page = await open(t, "card");
+  const card = page.locator("tv-show-monitor-card");
+  const editor = page.locator("tv-show-monitor-card-editor");
+  const toggle = editor.getByRole("checkbox", { name: "One episode per show" });
+  const rows = card.locator(".episode");
+  const visibleEpisodes = () => rows.locator(".copy > span:nth-child(2)").allTextContents();
+  await card.getByText("Cached episode", { exact: false }).waitFor();
+
+  const maximum = editor.getByRole("spinbutton", { name: "Maximum episodes" });
+  await maximum.fill("2");
+  await maximum.press("Tab");
+  assert.equal(await toggle.isChecked(), false);
+  assert.deepEqual(await visibleEpisodes(), ["S02E02 · Two arrivals", "S02E03 · Three arrivals"]);
+
+  await toggle.check();
+  assert.equal(await page.evaluate(() => window.edited.one_episode_per_show), true);
+  assert.deepEqual(await visibleEpisodes(), ["S02E02 · Two arrivals", "S02E01 · Cached episode"]);
+
+  await editor.getByRole("listbox", { name: /Shows/ }).selectOption("216");
+  await editor.getByRole("checkbox", { name: "Include recently aired" }).check();
+  assert.deepEqual(await visibleEpisodes(), ["S02E02 · Two arrivals", "S02E01 · Previous episode"]);
+
+  await toggle.uncheck();
+  assert.equal(await page.evaluate(() => window.edited.one_episode_per_show), false);
+  assert.deepEqual(await visibleEpisodes(), ["S02E02 · Two arrivals", "S02E03 · Three arrivals"]);
+});
+
 test("editing a card field preserves Lovelace layout, visibility and extension settings", async (t) => {
   const page = await open(t, "card");
   const editor = page.locator("tv-show-monitor-card-editor");

@@ -10,6 +10,7 @@ const MAX_DAYS = 180;
 const MAX_EPISODES = 25;
 const DEFAULTS = {
   title: "TV Show Monitor", days: 7, max_episodes: 8, show_ids: [],
+  one_episode_per_show: false,
   artwork: true, recent: false, compact: false, show_viewer_link: true,
 };
 
@@ -27,6 +28,7 @@ function normalize(config) {
     show_ids: Array.isArray(config.show_ids) ? [...new Set(config.show_ids.map(Number).filter(
       (id) => Number.isSafeInteger(id) && id > 0,
     ))].slice(0, 50) : [],
+    one_episode_per_show: config.one_episode_per_show === true,
     artwork: config.artwork !== false,
     recent: config.recent === true,
     compact: config.compact === true,
@@ -126,10 +128,18 @@ class TVShowMonitorCard extends HTMLElement {
     const shows = this._snapshot.shows.filter((show) => !config.show_ids.length || config.show_ids.includes(show.id));
     const entries = shows.flatMap((show) => show.episodes.map((episode) => ({ show, episode })));
     const sort = (left, right) => compareEpisodes(left.episode, right.episode) || left.show.id - right.show.id;
-    const upcoming = entries.filter(({ episode }) => {
+    const scheduled = entries.filter(({ episode }) => {
       const days = dayDifference(today, episode.date);
       return days >= 0 && days < config.days && !isAired(episode, today, now);
-    }).sort(sort).slice(0, config.max_episodes);
+    }).sort(sort);
+    const upcoming = [];
+    const seenShows = new Set();
+    for (const entry of scheduled) {
+      if (config.one_episode_per_show && seenShows.has(entry.show.id)) continue;
+      seenShows.add(entry.show.id);
+      upcoming.push(entry);
+      if (upcoming.length === config.max_episodes) break;
+    }
     const recent = config.recent ? entries.filter(({ episode }) => (
       dayDifference(episode.date, today) < 7 && isAired(episode, today, now)
     )).sort((a, b) => sort(b, a)).slice(0, config.max_episodes - upcoming.length) : [];
@@ -206,6 +216,8 @@ class TVShowMonitorCardEditor extends HTMLElement {
         </div>
         <label>Shows <select name="show_ids" multiple size="4"></select>
           <small>Select none to include all followed shows.</small></label>
+        <label class="checkbox"><input type="checkbox" name="one_episode_per_show" aria-describedby="one-episode-hint"> One episode per show</label>
+        <small id="one-episode-hint">Show only the next upcoming episode for each show.</small>
         <label class="checkbox"><input type="checkbox" name="artwork"> Show artwork</label>
         <label class="checkbox"><input type="checkbox" name="recent"> Include recently aired</label>
         <label class="checkbox"><input type="checkbox" name="compact"> Compact presentation</label>
@@ -232,7 +244,7 @@ class TVShowMonitorCardEditor extends HTMLElement {
         if (control.type === "number") this._validateNumber(control);
       }
     }
-    for (const name of ["artwork", "recent", "compact", "show_viewer_link"]) {
+    for (const name of ["one_episode_per_show", "artwork", "recent", "compact", "show_viewer_link"]) {
       this._form.elements.namedItem(name).checked = this._settings[name];
     }
     this._renderShows();
