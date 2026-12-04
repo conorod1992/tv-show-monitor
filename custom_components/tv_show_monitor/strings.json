@@ -147,6 +147,20 @@
       "shows_stale": {
         "name": "Shows with outdated schedule data"
       }
+    },
+    "event": {
+      "events": {
+        "name": "Events",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "episode_starts_airing": "Episode starts airing",
+              "new_episodes_scheduled": "New episodes scheduled",
+              "show_status_changed": "Show status changed"
+            }
+          }
+        }
+      }
     }
   },
   "issues": {
@@ -180,6 +194,52 @@
           "name": "Result limit",
           "description": "Return at most this many rows, up to 25."
         }
+      }
+    }
+  },
+  "triggers": {
+    "episode_starts_airing": {
+      "name": "Episode starts airing",
+      "description": "Triggers at the known scheduled start of a followed episode.",
+      "fields": {
+        "shows": {
+          "name": "Shows",
+          "description": "Choose specific shows, or leave empty to include all followed shows in the target."
+        }
+      }
+    },
+    "new_episodes_scheduled": {
+      "name": "New episodes scheduled",
+      "description": "Triggers when TVmaze adds one or more upcoming episodes for a followed show.",
+      "fields": {
+        "shows": {
+          "name": "Shows",
+          "description": "Choose specific shows, or leave empty to include all followed shows in the target."
+        }
+      }
+    },
+    "show_status_changed": {
+      "name": "Show status changed",
+      "description": "Triggers when a followed show changes from one known TVmaze status to another.",
+      "fields": {
+        "shows": {
+          "name": "Shows",
+          "description": "Choose specific shows, or leave empty to include all followed shows in the target."
+        },
+        "new_status": {
+          "name": "New status",
+          "description": "Leave empty for any transition. TVmaze groups cancellations and planned endings under Ended."
+        }
+      }
+    }
+  },
+  "selector": {
+    "show_status": {
+      "options": {
+        "In Development": "In development",
+        "Running": "Running",
+        "To Be Determined": "To be determined",
+        "Ended": "Ended (includes cancellations)"
       }
     }
   }

@@ -1,0 +1,32 @@
+.schedule_target: &schedule_target
+  entity:
+    integration: tv_show_monitor
+.shows_field: &shows_field
+  selector:
+    device:
+      multiple: true
+      filter:
+        - integration: tv_show_monitor
+          model: TV Show
+
+episode_starts_airing:
+  target: *schedule_target
+  fields:
+    shows: *shows_field
+new_episodes_scheduled:
+  target: *schedule_target
+  fields:
+    shows: *shows_field
+show_status_changed:
+  target: *schedule_target
+  fields:
+    shows: *shows_field
+    new_status:
+      selector:
+        select:
+          translation_key: show_status
+          options:
+            - In Development
+            - Running
+            - To Be Determined
+            - Ended

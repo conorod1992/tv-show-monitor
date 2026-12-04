@@ -10,9 +10,10 @@ from datetime import UTC, datetime, timedelta
 from functools import cached_property
 from zoneinfo import ZoneInfo
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_CORE_CONFIG_UPDATE, EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
     async_track_point_in_time,
     async_track_time_change,
@@ -26,6 +27,7 @@ from .const import (
     CONF_REMINDER_LEADS,
     DOMAIN,
     ENDED_RECHECK_DAYS,
+    EPISODE_STARTS_AIRING,
     EVENT_EPISODE_AIRING,
     EVENT_EPISODE_REMINDER,
     EVENT_EPISODE_TODAY,
@@ -33,7 +35,11 @@ from .const import (
     EVENT_STATUS_CHANGED,
     MAX_EVENT_KEYS,
     MISSING_SHOW_404_THRESHOLD,
+    NEW_EPISODES_SCHEDULED,
     REMINDER_LEADS,
+    SHOW_STATUS_CHANGED,
+    SHOW_STATUSES,
+    SIGNAL_OCCURRENCE,
     STORAGE_KEY_PREFIX,
     STORAGE_VERSION,
     ConfiguredShow,
@@ -58,6 +64,7 @@ from .schedule import (
 _LOGGER = logging.getLogger(__name__)
 MAX_CONCURRENT_REQUESTS = 5
 AIRING_EVENT_CATCH_UP_WINDOW = timedelta(hours=6)
+AIRING_TRIGGER_GRACE = timedelta(minutes=2)
 REMINDER_TIMER_GRACE = timedelta(minutes=2)
 UTC_ZONE = ZoneInfo("UTC")
 
@@ -86,6 +93,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         self.client = client
         self.shows = shows
         self._entry_id = config_entry.entry_id
+        self._entry = config_entry
         self._skip_initial_unchanged = skip_initial_unchanged
         self._states: dict[int, LastKnownState] = {}
         self._store: Store[dict[str, object]] = Store(
@@ -313,20 +321,6 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                                 schedule.next_episode,
                             ),
                         )
-                    if (
-                        previous.show_status is not None
-                        and schedule.show_status is not None
-                        and previous.show_status != schedule.show_status
-                    ):
-                        self.hass.bus.async_fire(
-                            EVENT_STATUS_CHANGED,
-                            {
-                                "tvmaze_show_id": show.tvmaze_id,
-                                "show_name": show.canonical_name,
-                                "old_status": previous.show_status,
-                                "new_status": schedule.show_status,
-                            },
-                        )
 
                 # An airing or midnight callback may have fired while the request
                 # was in flight. Preserve its marker from the latest state.
@@ -340,6 +334,21 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 episodes, truncated, unconfirmed = reconcile_episode_cache(
                     latest, schedule, refreshed_at, self.zone, verified=verified
                 )
+                old_status = latest.last_known_status or latest.show_status
+                if old_status not in SHOW_STATUSES:
+                    old_status = None
+                new_status = (
+                    schedule.show_status
+                    if schedule.show_status in SHOW_STATUSES
+                    else None
+                )
+                scheduled_ids = latest.scheduled_episode_ids
+                if verified:
+                    scheduled_ids = (
+                        None
+                        if truncated or unconfirmed
+                        else tuple(episode.episode_id for episode in episodes)
+                    )
                 delivered = dict.fromkeys(latest.delivered_events)
                 if latest.episode_today_fired_key:
                     delivered[
@@ -356,6 +365,8 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                     last_update_attempt=attempt,
                     last_attempt_successful=True,
                     show_status=schedule.show_status,
+                    last_known_status=new_status or old_status,
+                    scheduled_episode_ids=scheduled_ids,
                     previous_episode=schedule.previous_episode,
                     show_image_url=schedule.show_image_url,
                     consecutive_not_found=0,
@@ -389,6 +400,42 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                         else None
                     ),
                 )
+                current = self._states[show.tvmaze_id]
+                if (
+                    old_status is not None
+                    and new_status is not None
+                    and old_status != new_status
+                ):
+                    data = {
+                        "tvmaze_show_id": show.tvmaze_id,
+                        "show_name": show.canonical_name,
+                        "old_status": old_status,
+                        "new_status": new_status,
+                    }
+                    self.hass.bus.async_fire(EVENT_STATUS_CHANGED, data)
+                    self._publish_occurrence(SHOW_STATUS_CHANGED, data, refreshed_at)
+                if (
+                    verified
+                    and scheduled_ids is not None
+                    and latest.scheduled_episode_ids is not None
+                ):
+                    known_ids = set(latest.scheduled_episode_ids)
+                    additions = [
+                        _episode_event_data(show, current, episode)
+                        for episode in actionable_episodes(current)
+                        if episode.episode_id not in known_ids
+                        and not has_aired(episode, refreshed_at, self.zone)
+                    ]
+                    if additions:
+                        self._publish_occurrence(
+                            NEW_EPISODES_SCHEDULED,
+                            {
+                                "tvmaze_show_id": show.tvmaze_id,
+                                "show_name": show.canonical_name,
+                                "episodes": additions,
+                            },
+                            refreshed_at,
+                        )
             if self._initial_schedule_ready:
                 self._check_episode_events(show)
 
@@ -582,7 +629,23 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         delivery_key = f"{event_type}:{key}"
         if legacy_key == key or delivery_key in current.delivered_events:
             return False
-        self.hass.bus.async_fire(event_type, _episode_event_data(show, state, episode))
+        data = _episode_event_data(show, state, episode)
+        self.hass.bus.async_fire(event_type, data)
+        if event_type == EVENT_EPISODE_AIRING:
+            # Keep the older bus event's catch-up policy. The native trigger
+            # represents the start itself and tolerates a short dispatch delay.
+            now = datetime.now(UTC)
+            stamp = episode_stamp(episode)
+            prefix = f"{EVENT_EPISODE_AIRING}:{episode.episode_id}:"
+            if (
+                stamp is not None
+                and stamp <= now <= stamp + AIRING_TRIGGER_GRACE
+                and not any(
+                    delivered.startswith(prefix)
+                    for delivered in current.delivered_events
+                )
+            ):
+                self._publish_occurrence(EPISODE_STARTS_AIRING, data, stamp)
         current = _with_delivered_event(current, delivery_key)
         if (
             current.episode is not None
@@ -595,6 +658,25 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             )
         self._states[show.tvmaze_id] = current
         return True
+
+    @callback
+    def _publish_occurrence(
+        self, kind: str, data: dict[str, object], occurred_at: datetime
+    ) -> None:
+        """Publish one occurrence to the native trigger and shared event entity."""
+        if (
+            self._closed
+            or not self._startup_events_ready
+            or self._entry.state is not ConfigEntryState.LOADED
+        ):
+            return
+        async_dispatcher_send(
+            self.hass,
+            SIGNAL_OCCURRENCE,
+            self._entry_id,
+            kind,
+            {**data, "occurred_at": occurred_at.isoformat()},
+        )
 
     async def _async_fire_episode_airing(self, show: ConfiguredShow, key: str) -> None:
         """Deliver an exact airing for an episode still in the schedule."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, ConfiguredShow, ShowUpdateResult
+from .const import DOMAIN, SHOW_DEVICE_MODEL, ConfiguredShow, ShowUpdateResult
 from .coordinator import TVShowMonitorCoordinator
 
 
@@ -23,7 +23,7 @@ class TVShowMonitorEntity(CoordinatorEntity[TVShowMonitorCoordinator]):
             "identifiers": {(DOMAIN, str(show.tvmaze_id))},
             "name": show.canonical_name,
             "manufacturer": "TVmaze",
-            "model": "TV Show",
+            "model": SHOW_DEVICE_MODEL,
             "configuration_url": show.show_url,
         }
 
