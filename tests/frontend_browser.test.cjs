@@ -280,6 +280,49 @@ test("editing a card field preserves Lovelace layout, visibility and extension s
   assert.deepEqual(await page.evaluate(() => window.edited), { ...config, title: "Evening schedule" });
 });
 
+test("card editor validates numeric limits and can hide the viewer link", async (t) => {
+  const page = await open(t, "card");
+  const card = page.locator("tv-show-monitor-card");
+  const editor = page.locator("tv-show-monitor-card-editor");
+  const link = card.getByRole("link", { name: "Open TV Show Monitor" });
+  await link.waitFor();
+  await page.evaluate(() => {
+    const show = window.snapshot.shows[0];
+    const distant = [179, 180].map((days) => ({
+      ...show.episodes[3],
+      id: 100 + days,
+      name: `Episode at offset ${days}`,
+      date: new Date(Date.parse("2026-10-12") + days * 86_400_000).toISOString().slice(0, 10),
+    }));
+    window.publish({ ...window.snapshot, shows: [{ ...show, episodes: [...show.episodes, ...distant] }] });
+  });
+  for (const [label, field, max] of [
+    ["Date range (days)", "days", 180],
+    ["Maximum episodes", "max_episodes", 25],
+  ]) {
+    const input = editor.getByRole("spinbutton", { name: label });
+    const before = await page.evaluate(() => window.edited);
+    await input.fill(String(max + 1));
+    await input.press("Tab");
+    await editor.getByText(`Enter a whole number from 1 to ${max}.`).waitFor();
+    assert.equal(await input.getAttribute("aria-invalid"), "true");
+    assert.deepEqual(await page.evaluate(() => window.edited), before);
+    await input.fill(String(max));
+    await input.press("Tab");
+    assert.equal(await input.getAttribute("aria-invalid"), null);
+    assert.equal(await page.evaluate((key) => window.edited[key], field), max);
+  }
+  await card.getByText("Episode at offset 179", { exact: false }).waitFor();
+  assert.equal(await card.getByText("Episode at offset 180", { exact: false }).count(), 0);
+  const toggle = editor.getByRole("checkbox", { name: "Show Open TV Show Monitor link" });
+  assert.equal(await toggle.isChecked(), true);
+  await toggle.uncheck();
+  assert.equal(await link.count(), 0);
+  assert.equal(await page.evaluate(() => window.edited.show_viewer_link), false);
+  await toggle.check();
+  await link.waitFor();
+});
+
 test("an open show dialog updates its schedule while preserving the description, focus and scroll", async (t) => {
   const page = await open(t, "admin");
   const panel = page.locator("tv-show-monitor-panel");

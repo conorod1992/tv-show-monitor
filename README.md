@@ -89,8 +89,9 @@ to show it in their sidebar.
 After TV Show Monitor is set up, edit a dashboard, select **Add card**, and
 choose **TV Show Monitor**. The integration loads the card module automatically.
 If the picker has been open since installation, reload the Home Assistant page.
-The visual editor lets you choose a title, 1–30 days, up to 25 episode rows,
-specific followed shows, artwork, recent episodes and compact spacing.
+The visual editor lets you choose a title, 1–180 days, up to 25 episode rows,
+specific followed shows, artwork, recent episodes, compact spacing and whether
+to show the viewer link.
 Leave the show selection empty to include all followed shows you can read.
 Recent episodes use the spare rows after the upcoming list.
 
@@ -106,6 +107,7 @@ max_episodes: 8
 artwork: true
 recent: true
 compact: false
+show_viewer_link: true
 # Optional list of TVmaze show IDs
 # show_ids: [216]
 ```

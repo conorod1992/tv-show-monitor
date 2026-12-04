@@ -6,9 +6,11 @@ import {
 
 const CARD_TYPE = "tv-show-monitor-card";
 const EDITOR_TYPE = "tv-show-monitor-card-editor";
+const MAX_DAYS = 180;
+const MAX_EPISODES = 25;
 const DEFAULTS = {
   title: "TV Show Monitor", days: 7, max_episodes: 8, show_ids: [],
-  artwork: true, recent: false, compact: false,
+  artwork: true, recent: false, compact: false, show_viewer_link: true,
 };
 
 function boundedNumber(value, fallback, min, max) {
@@ -20,14 +22,15 @@ function normalize(config) {
   return {
     type: `custom:${CARD_TYPE}`,
     title: typeof config.title === "string" ? config.title.slice(0, 100) : DEFAULTS.title,
-    days: boundedNumber(config.days, DEFAULTS.days, 1, 30),
-    max_episodes: boundedNumber(config.max_episodes, DEFAULTS.max_episodes, 1, 25),
+    days: boundedNumber(config.days, DEFAULTS.days, 1, MAX_DAYS),
+    max_episodes: boundedNumber(config.max_episodes, DEFAULTS.max_episodes, 1, MAX_EPISODES),
     show_ids: Array.isArray(config.show_ids) ? [...new Set(config.show_ids.map(Number).filter(
       (id) => Number.isSafeInteger(id) && id > 0,
     ))].slice(0, 50) : [],
     artwork: config.artwork !== false,
     recent: config.recent === true,
     compact: config.compact === true,
+    show_viewer_link: config.show_viewer_link !== false,
   };
 }
 
@@ -156,7 +159,7 @@ class TVShowMonitorCard extends HTMLElement {
       ${title}${status ? '<p class="status">Some schedules are unavailable, incomplete or cached.</p>' : ""}
       ${upcoming.length ? list(upcoming) : `<p>${empty}</p>`}
       ${recent.length ? `<h3>Recently aired</h3>${list(recent)}` : ""}
-      <footer><a href="/tv-show-monitor">Open TV Show Monitor</a></footer>
+      ${config.show_viewer_link ? '<footer><a href="/tv-show-monitor">Open TV Show Monitor</a></footer>' : ""}
     </div>`;
     const buttons = Array.from(container.querySelectorAll(".episode"));
     for (const button of buttons) {
@@ -189,16 +192,24 @@ class TVShowMonitorCardEditor extends HTMLElement {
         .checkbox { display: flex; align-items: center; gap: 8px; min-height: 28px; }
         input[type=checkbox] { width: auto; accent-color: var(--primary-color); }
         small { color: var(--secondary-text-color); }
+        .number-error { color: var(--error-color, var(--primary-text-color)); }
       </style>
       <form>
         <label>Title <input name="title" type="text" maxlength="100"></label>
-        <label>Date range (days) <input name="days" type="number" min="1" max="30" step="1"></label>
-        <label>Maximum episodes <input name="max_episodes" type="number" min="1" max="25" step="1"></label>
+        <div>
+          <label>Date range (days) <input name="days" type="number" min="1" max="${MAX_DAYS}" step="1" required aria-describedby="days-error"></label>
+          <small id="days-error" class="number-error" role="status"></small>
+        </div>
+        <div>
+          <label>Maximum episodes <input name="max_episodes" type="number" min="1" max="${MAX_EPISODES}" step="1" required aria-describedby="max_episodes-error"></label>
+          <small id="max_episodes-error" class="number-error" role="status"></small>
+        </div>
         <label>Shows <select name="show_ids" multiple size="4"></select>
           <small>Select none to include all followed shows.</small></label>
         <label class="checkbox"><input type="checkbox" name="artwork"> Show artwork</label>
         <label class="checkbox"><input type="checkbox" name="recent"> Include recently aired</label>
         <label class="checkbox"><input type="checkbox" name="compact"> Compact presentation</label>
+        <label class="checkbox"><input type="checkbox" name="show_viewer_link"> Show Open TV Show Monitor link</label>
       </form>`;
     this._form = this.shadowRoot.querySelector("form");
     this._config = {};
@@ -207,6 +218,7 @@ class TVShowMonitorCardEditor extends HTMLElement {
     this._form.addEventListener("change", (event) => this._change(event.target));
     this._form.addEventListener("input", (event) => {
       if (event.target.name === "title") this._change(event.target);
+      if (event.target.type === "number") this._validateNumber(event.target);
     });
   }
 
@@ -215,9 +227,12 @@ class TVShowMonitorCardEditor extends HTMLElement {
     this._settings = normalize(config);
     for (const name of ["title", "days", "max_episodes"]) {
       const control = this._form.elements.namedItem(name);
-      if (this.shadowRoot.activeElement !== control) control.value = this._settings[name];
+      if (this.shadowRoot.activeElement !== control) {
+        control.value = this._settings[name];
+        if (control.type === "number") this._validateNumber(control);
+      }
     }
-    for (const name of ["artwork", "recent", "compact"]) {
+    for (const name of ["artwork", "recent", "compact", "show_viewer_link"]) {
       this._form.elements.namedItem(name).checked = this._settings[name];
     }
     this._renderShows();
@@ -265,7 +280,8 @@ class TVShowMonitorCardEditor extends HTMLElement {
 
   _change(control) {
     const name = control.name;
-    if (!Object.hasOwn(DEFAULTS, name) || !control.validity.valid) return;
+    if (!Object.hasOwn(DEFAULTS, name)) return;
+    if (control.type === "number" ? !this._validateNumber(control) : !control.validity.valid) return;
     let value = control.value;
     if (control.type === "checkbox") value = control.checked;
     if (control.type === "number") value = control.valueAsNumber;
@@ -275,6 +291,15 @@ class TVShowMonitorCardEditor extends HTMLElement {
     this.dispatchEvent(new CustomEvent("config-changed", {
       detail: { config: this._config }, bubbles: true, composed: true,
     }));
+  }
+
+  _validateNumber(control) {
+    const valid = control.validity.valid;
+    this.shadowRoot.querySelector(`#${control.name}-error`).textContent =
+      valid ? "" : `Enter a whole number from ${control.min} to ${control.max}.`;
+    if (valid) control.removeAttribute("aria-invalid");
+    else control.setAttribute("aria-invalid", "true");
+    return valid;
   }
 }
 
