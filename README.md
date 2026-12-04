@@ -89,8 +89,9 @@ to show it in their sidebar.
 After TV Show Monitor is set up, edit a dashboard, select **Add card**, and
 choose **TV Show Monitor**. The integration loads the card module automatically.
 If the picker has been open since installation, reload the Home Assistant page.
-The visual editor lets you choose a title, 1–30 days, up to 25 episode rows,
-specific followed shows, artwork, recent episodes and compact spacing.
+The visual editor lets you choose a title, 1–180 days, up to 25 episode rows,
+specific followed shows, artwork, recent episodes, compact spacing and whether
+to show the viewer link.
 Leave the show selection empty to include all followed shows you can read.
 Recent episodes use the spare rows after the upcoming list.
 
@@ -106,6 +107,7 @@ max_episodes: 8
 artwork: true
 recent: true
 compact: false
+show_viewer_link: true
 # Optional list of TVmaze show IDs
 # show_ids: [216]
 ```
@@ -191,6 +193,40 @@ the latest attempt and whether it succeeded; a failed attempt also exposes a sho
 safe `last_error`. Last-good lifecycle metadata, artwork, previous episode and next
 episode data are preserved through transient refresh failures and Home Assistant
 restarts.
+
+## Visual automations
+
+In the automation editor, add **Episode starts airing**, **New episodes
+scheduled**, or **Show status changed**. Under **By target**, select the
+**TV Show Monitor** device or its **Events** entity to watch the whole
+integration. Use the optional **Shows** picker to narrow the trigger to
+one or more followed show devices. On Home Assistant 2026.6, enable
+**Purpose-specific triggers and conditions** under **Settings → System → Labs**
+for the visual picker and the built-in Event received trigger.
+
+- **Notify when a followed show ends or is cancelled.** Add **Show status
+  changed**, leave **Shows** empty, choose **Ended (includes cancellations)**
+  under **New status**, and add a notification action. TVmaze groups
+  cancellations and planned endings into the same status.
+- **Listen for more than one type of event.** Add **Event received**, target
+  **TV Show Monitor Events**, and select the event types you want, such as
+  **Episode starts airing** and **New episodes scheduled**. The entity also
+  shows the last occurrence in Home Assistant.
+
+Both interfaces provide `event_type`, `occurred_at`, `show_name`, and
+`tvmaze_show_id`. The named triggers put these fields directly under
+`trigger`. Event received exposes them through `trigger.to_state.attributes`.
+Airing adds `episode_id`, `episode_name`, `episode_code`, season, episode number,
+published date and time, and `air_stamp`. New schedules provide those episode
+details as a grouped `episodes` list. Status changes provide `old_status`
+and `new_status`.
+
+The airing trigger uses the existing local scheduler and accepts up to two
+minutes of dispatch delay. It reports scheduled airtime, which does not
+confirm streaming availability. Setup and reload refreshes establish the
+baseline without replaying occurrences. New-schedule notifications require
+two comparable verified schedules. A published date is enough to count as
+scheduled, and changes to a known episode's time do not count as additions.
 
 ## Home Assistant events
 

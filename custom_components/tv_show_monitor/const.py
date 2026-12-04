@@ -20,7 +20,7 @@ ENDED_RECHECK_DAYS = 30
 CONF_SHOWS = "shows"
 CONF_SHOW_NAMES = "show_names"
 CONF_POLL_INTERVAL = "poll_interval_hours"
-PLATFORMS = ["sensor"]
+PLATFORMS = ["sensor", "event"]
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}.state"
 NO_NEXT_EPISODE = "No next episode found"
@@ -29,6 +29,19 @@ EVENT_EPISODE_TODAY = f"{DOMAIN}_episode_today"
 EVENT_EPISODE_AIRING = f"{DOMAIN}_episode_airing"
 EVENT_STATUS_CHANGED = f"{DOMAIN}_status_changed"
 EVENT_EPISODE_REMINDER = f"{DOMAIN}_episode_reminder"
+SIGNAL_OCCURRENCE = f"{DOMAIN}_occurrence"
+EPISODE_STARTS_AIRING = "episode_starts_airing"
+NEW_EPISODES_SCHEDULED = "new_episodes_scheduled"
+SHOW_STATUS_CHANGED = "show_status_changed"
+OCCURRENCE_TYPES = (EPISODE_STARTS_AIRING, NEW_EPISODES_SCHEDULED, SHOW_STATUS_CHANGED)
+SHOW_STATUS_OPTIONS = {
+    "in_development": "In Development",
+    "running": "Running",
+    "to_be_determined": "To Be Determined",
+    "ended": "Ended",
+}
+SHOW_STATUSES = frozenset(SHOW_STATUS_OPTIONS.values())
+SHOW_DEVICE_MODEL = "TV Show"
 CONF_REMINDER_LEADS = "reminder_leads"
 REMINDER_LEADS = {
     "5": "5 minutes",
@@ -155,6 +168,8 @@ class LastKnownState:
     summary: str | None = None
     unconfirmed_episode_ids: tuple[int, ...] = ()
     airings_tracked_from: str | None = None
+    last_known_status: str | None = None
+    scheduled_episode_ids: tuple[int, ...] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return a serialisable representation."""
@@ -167,6 +182,8 @@ class LastKnownState:
         value["episodes"] = [episode.as_dict() for episode in self.episodes]
         value["delivered_events"] = list(self.delivered_events)
         value["unconfirmed_episode_ids"] = list(self.unconfirmed_episode_ids)
+        if self.scheduled_episode_ids is not None:
+            value["scheduled_episode_ids"] = list(self.scheduled_episode_ids)
         return value
 
     @classmethod
@@ -176,6 +193,7 @@ class LastKnownState:
         previous_episode = value.get("previous_episode")
         consecutive_not_found = value.get("consecutive_not_found", 0)
         schedule_days = value.get("schedule_days", [])
+        scheduled_ids = value.get("scheduled_episode_ids")
         if not isinstance(schedule_days, list) or not all(
             isinstance(day, str) for day in schedule_days
         ):
@@ -223,6 +241,14 @@ class LastKnownState:
                 if type(episode_id) is int and episode_id > 0
             ),
             airings_tracked_from=_optional_str(value.get("airings_tracked_from")),
+            last_known_status=_optional_str(value.get("last_known_status")),
+            scheduled_episode_ids=(
+                tuple(scheduled_ids)
+                if isinstance(scheduled_ids, list)
+                and len(scheduled_ids) <= MAX_UPCOMING_EPISODES + MAX_RECENT_EPISODES
+                and all(type(item) is int and item > 0 for item in scheduled_ids)
+                else None
+            ),
         )
 
 

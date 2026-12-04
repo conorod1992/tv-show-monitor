@@ -1,0 +1,7 @@
+{
+  "triggers": {
+    "episode_starts_airing": { "trigger": "mdi:television-play" },
+    "new_episodes_scheduled": { "trigger": "mdi:calendar-plus" },
+    "show_status_changed": { "trigger": "mdi:television-guide" }
+  }
+}
