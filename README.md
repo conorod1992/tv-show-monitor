@@ -96,6 +96,8 @@ The visual editor lets you choose a title, 1–180 days, up to 25 episode rows,
 specific followed shows, artwork, recent episodes, compact spacing and whether
 to show the viewer link.
 Leave the show selection empty to include all followed shows you can read.
+Enable **One episode per show** to keep only the earliest upcoming episode
+for each show in the date range. The card applies this before the row limit.
 Recent episodes use the spare rows after the upcoming list.
 
 The card uses the same schedule cache as the viewer. Select an episode to
@@ -107,6 +109,7 @@ type: custom:tv-show-monitor-card
 title: This week's TV
 days: 7
 max_episodes: 8
+one_episode_per_show: true
 artwork: true
 recent: true
 compact: false
