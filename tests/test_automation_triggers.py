@@ -117,9 +117,11 @@ async def test_schedule_automation_discovery_delivery_and_lifecycle(
         keys = {f"{DOMAIN}.{kind}" for kind in OCCURRENCE_TYPES}
         descriptions = await trigger.async_get_all_descriptions(hass)
         assert keys <= descriptions.keys()
-        assert descriptions[f"{DOMAIN}.show_status_changed"]["fields"]["new_status"][
-            "selector"
-        ]["select"]["options"] == list(SHOW_STATUS_OPTIONS)
+        status_selector = descriptions[f"{DOMAIN}.show_status_changed"]["fields"][
+            "new_status"
+        ]["selector"]["select"]
+        assert status_selector["mode"] == "dropdown"
+        assert status_selector["options"] == list(SHOW_STATUS_OPTIONS)
         assert descriptions[f"{DOMAIN}.new_episodes_scheduled"]["fields"]["shows"][
             "selector"
         ]["device"]["multiple"]

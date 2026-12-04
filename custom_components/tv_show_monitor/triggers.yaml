@@ -24,6 +24,7 @@ show_status_changed:
     new_status:
       selector:
         select:
+          mode: dropdown
           translation_key: show_status
           options:
             - in_development
