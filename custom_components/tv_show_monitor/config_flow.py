@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.config_entries import (
@@ -30,6 +31,7 @@ from .const import (
     REMINDER_LEADS,
     ConfiguredShow,
 )
+from .management import affected_references
 from .pacing import request_pacer
 
 _LOGGER = logging.getLogger(__name__)
@@ -38,17 +40,34 @@ CONF_SHOW_ID = "show_id"
 CONF_SHOW_NAME = "show_name"
 
 
+@dataclass(slots=True, eq=False)
+class _ImportRow:
+    """One editable title. Draft selections never update a config entry."""
+
+    title: str
+    candidates: list[ShowSearchCandidate]
+    match: ShowSearchCandidate | None
+    error: str | None = None
+
+    @property
+    def label(self) -> str:
+        result = self.match.as_configured_show(self.title).label if self.match else "?"
+        return f"{self.title} → {result}"
+
+
+def _preview_text(value: str) -> str:
+    """Treat user and provider titles in Markdown descriptions as text."""
+    return "`" + " ".join(value.replace("`", "'").split()) + "`"
+
+
 class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
     """Configure a singleton TV Show Monitor entry."""
 
     VERSION = 1
 
     def __init__(self) -> None:
-        self._setup_raw = ""
-        self._setup_pending: list[str] = []
-        self._setup_selected: list[ConfiguredShow] = []
-        self._pending_query: str | None = None
-        self._pending_candidates: list[ShowSearchCandidate] = []
+        self._rows: list[_ImportRow] = []
+        self._editing = 0
 
     @staticmethod
     def async_get_options_flow(config_entry: ConfigEntry) -> TVShowMonitorOptionsFlow:
@@ -58,18 +77,46 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Collect show names and resolve them against TVmaze."""
+        """Keep single-title setup fast and stage bulk imports for review."""
+        if self._async_current_entries():
+            return self.async_abort(reason="already_configured")
         errors: dict[str, str] = {}
         placeholders: dict[str, str] = {}
         if user_input is not None:
-            self._setup_raw = str(user_input[CONF_SHOW_NAMES])
-            names, error = _normalise_names(self._setup_raw)
+            names, error = _normalise_names(str(user_input[CONF_SHOW_NAMES]))
             if error:
                 errors["base"] = error
             else:
-                self._setup_pending = names
-                self._setup_selected = []
-                return await self._async_continue_setup()
+                self._rows = []
+                searches: dict[str, tuple[list[ShowSearchCandidate], str | None]] = {}
+                offline = False
+                for title in names:
+                    key = title.casefold()
+                    if key not in searches:
+                        searches[key] = (
+                            ([], "cannot_connect")
+                            if offline
+                            else await _async_search_candidates(self.hass, title)
+                        )
+                    candidates, error = searches[key]
+                    if error == "cannot_connect":
+                        offline = True
+                    match = _automatic_candidate(title, candidates)
+                    if match and self._taken(match.tvmaze_id):
+                        error = "duplicate_resolved_show"
+                        match = None
+                    self._rows.append(_ImportRow(title, candidates, match, error))
+
+                if len(self._rows) > 1:
+                    return await self.async_step_review()
+                row = self._rows[0]
+                if row.error:
+                    errors["base"] = row.error
+                    placeholders["title"] = row.title
+                elif not row.match:
+                    return await self.async_step_select_show()
+                else:
+                    return await self._async_finish()
         return self.async_show_form(
             step_id="user",
             data_schema=_show_schema(user_input),
@@ -77,62 +124,151 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
             description_placeholders=placeholders,
         )
 
+    def _taken(self, show_id: int, *, ignore: int | None = None) -> bool:
+        return any(
+            index != ignore and row.match and row.match.tvmaze_id == show_id
+            for index, row in enumerate(self._rows)
+        )
+
     async def async_step_select_show(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Let the user disambiguate an ambiguous setup search."""
-        if not self._pending_query or not self._pending_candidates:
-            return await self.async_step_user()
-        if user_input is None:
-            return self._candidate_form("select_show", self._pending_candidates)
-
-        candidate = _candidate_by_id(
-            self._pending_candidates, int(user_input[CONF_CANDIDATE_ID])
+        """Disambiguate a single title."""
+        row = self._rows[0]
+        if user_input is not None:
+            row.match = _candidate_by_id(
+                row.candidates, int(user_input[CONF_CANDIDATE_ID])
+            )
+            if row.match:
+                return await self._async_finish()
+        return self.async_show_form(
+            step_id="select_show",
+            data_schema=_candidate_schema(row.candidates),
+            errors={"base": "invalid_selection"} if user_input is not None else {},
+            description_placeholders={"title": row.title},
         )
-        if candidate is None:
-            return self._candidate_form(
-                "select_show", self._pending_candidates, {"base": "invalid_selection"}
-            )
-        if candidate.tvmaze_id in {show.tvmaze_id for show in self._setup_selected}:
-            return self.async_show_form(
-                step_id="user",
-                data_schema=_show_schema({CONF_SHOW_NAMES: self._setup_raw}),
-                errors={"base": "duplicate_resolved_show"},
-                description_placeholders={"title": self._pending_query},
-            )
-        self._setup_selected.append(candidate.as_configured_show(self._pending_query))
-        self._pending_query = None
-        self._pending_candidates = []
-        return await self._async_continue_setup()
 
-    async def _async_continue_setup(self) -> ConfigFlowResult:
-        while self._setup_pending:
-            query = self._setup_pending.pop(0)
-            candidates, error = await _async_search_candidates(self.hass, query)
-            if error:
-                return self.async_show_form(
-                    step_id="user",
-                    data_schema=_show_schema({CONF_SHOW_NAMES: self._setup_raw}),
-                    errors={"base": error},
-                    description_placeholders={"title": query},
-                )
-            candidate = _automatic_candidate(query, candidates)
-            if candidate is None:
-                self._pending_query = query
-                self._pending_candidates = candidates
-                return self._candidate_form("select_show", candidates)
-            if candidate.tvmaze_id in {show.tvmaze_id for show in self._setup_selected}:
-                return self.async_show_form(
-                    step_id="user",
-                    data_schema=_show_schema({CONF_SHOW_NAMES: self._setup_raw}),
-                    errors={"base": "duplicate_resolved_show"},
-                    description_placeholders={"title": query},
-                )
-            self._setup_selected.append(candidate.as_configured_show(query))
+    async def async_step_review(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Review editions and choose just the row that needs attention."""
+        pending = [i for i, row in enumerate(self._rows) if row.match is None]
+        if user_input is not None:
+            if user_input.get("retry_failed"):
+                for row in self._rows:
+                    if row.error != "cannot_connect":
+                        continue
+                    await self._async_correct(row, row.title)
+                    if row.error == "cannot_connect":
+                        break
+                return await self.async_step_review()
+            if user_input.get("edit_row") or pending:
+                self._editing = int(user_input.get("edit_row") or str(pending[0]))
+                return await self.async_step_edit_import()
+            return await self._async_finish()
 
+        choices = [
+            selector.SelectOptionDict(value=str(i), label=f"{i + 1}. {row.label}")
+            for i, row in enumerate(self._rows)
+        ]
+        schema: dict[Any, Any] = {
+            vol.Optional("edit_row"): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=choices, mode=selector.SelectSelectorMode.DROPDOWN
+                )
+            )
+        }
+        if any(row.error == "cannot_connect" for row in self._rows):
+            schema[vol.Optional("retry_failed", default=False)] = (
+                selector.BooleanSelector()
+            )
+        return self.async_show_form(
+            step_id="review",
+            data_schema=vol.Schema(schema),
+            description_placeholders={
+                "count": str(len(self._rows)),
+                "pending": str(len(pending)),
+                "matches": "\n".join(
+                    f"- {'⚠' if i in pending else '✓'} {i + 1}. {_preview_text(row.label)}"
+                    for i, row in enumerate(self._rows)
+                ),
+            },
+        )
+
+    async def _async_correct(self, row: _ImportRow, query: str) -> None:
+        """Resolve just one row without discarding other decisions."""
+        row.title = query
+        row.candidates, row.error = await _async_search_candidates(self.hass, query)
+        row.match = _automatic_candidate(query, row.candidates)
+        if row.match and self._taken(row.match.tvmaze_id, ignore=self._rows.index(row)):
+            row.match = None
+            row.error = "duplicate_resolved_show"
+
+    async def async_step_edit_import(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Correct, disambiguate or omit a draft row, keeping the rest intact."""
+        row = self._rows[self._editing]
+        error = row.error
+        if user_input is not None:
+            query = str(user_input[CONF_SHOW_NAME]).strip()
+            if user_input.get("omit") and len(self._rows) > 1:
+                del self._rows[self._editing]
+                return await self.async_step_review()
+            if not query:
+                error = "no_shows"
+            elif query != row.title or not row.candidates:
+                await self._async_correct(row, query)
+                error = row.error
+                if row.match:
+                    return await self.async_step_review()
+            elif selected := user_input.get(CONF_CANDIDATE_ID):
+                candidate = _candidate_by_id(row.candidates, int(selected))
+                if candidate is None:
+                    error = "invalid_selection"
+                elif self._taken(candidate.tvmaze_id, ignore=self._editing):
+                    error = "duplicate_resolved_show"
+                else:
+                    row.match = candidate
+                    row.error = None
+                    return await self.async_step_review()
+            elif row.match:
+                return await self.async_step_review()
+            else:
+                error = "choose_match"
+
+        schema: dict[Any, Any] = {
+            vol.Required(CONF_SHOW_NAME, default=row.title): selector.TextSelector()
+        }
+        if row.candidates:
+            schema[vol.Optional(CONF_CANDIDATE_ID)] = _candidate_selector(
+                row.candidates
+            )
+        if len(self._rows) > 1:
+            schema[vol.Optional("omit", default=False)] = selector.BooleanSelector()
+        return self.async_show_form(
+            step_id="edit_import",
+            data_schema=vol.Schema(schema),
+            description_placeholders={
+                "title": row.title,
+                "number": str(self._editing + 1),
+            },
+            errors={"base": error} if error else {},
+        )
+
+    async def _async_finish(self) -> ConfigFlowResult:
+        """Commit a complete, unique selection once, after the last user action."""
         await self.async_set_unique_id(DOMAIN)
         self._abort_if_unique_id_configured()
-        shows = [show.as_dict() for show in self._setup_selected]
+        if self._async_current_entries():
+            return self.async_abort(reason="already_configured")
+        shows = [
+            row.match.as_configured_show(row.title).as_dict()
+            for row in self._rows
+            if row.match
+        ]
+        if len({item["tvmaze_id"] for item in shows}) != len(self._rows):
+            return await self.async_step_review()
         return self.async_create_entry(
             title=NAME,
             data={CONF_SHOWS: shows},
@@ -140,19 +276,6 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
                 CONF_SHOWS: shows,
                 CONF_POLL_INTERVAL: DEFAULT_POLL_INTERVAL_HOURS,
             },
-        )
-
-    def _candidate_form(
-        self,
-        step_id: str,
-        candidates: list[ShowSearchCandidate],
-        errors: dict[str, str] | None = None,
-    ) -> ConfigFlowResult:
-        return self.async_show_form(
-            step_id=step_id,
-            data_schema=_candidate_schema(candidates),
-            errors=errors or {},
-            description_placeholders={"title": self._pending_query or ""},
         )
 
 
@@ -163,13 +286,14 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
         self._pending_query: str | None = None
         self._pending_candidates: list[ShowSearchCandidate] = []
         self._change_show_id: int | None = None
+        self._replacement: ConfiguredShow | None = None
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Show the options management menu."""
         current = _entry_shows(self.config_entry)
-        menu_options = ["add_show"]
+        menu_options = ["add_show"] if len(current) < MAX_SHOWS else []
         if current:
             menu_options.extend(["remove_show", "change_match"])
         menu_options.extend(("poll_interval", "reminders"))
@@ -188,11 +312,7 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
         """Search for and add one show."""
         current = _entry_shows(self.config_entry)
         if len(current) >= MAX_SHOWS:
-            return self.async_show_form(
-                step_id="add_show",
-                data_schema=_single_show_schema(user_input),
-                errors={"base": "too_many_shows"},
-            )
+            return await self.async_step_init()
         errors: dict[str, str] = {}
         placeholders: dict[str, str] = {}
         if user_input is not None:
@@ -206,11 +326,19 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
                     placeholders["title"] = query
                 else:
                     self._pending_query = query
-                    self._pending_candidates = candidates
+                    followed = {
+                        show.tvmaze_id for show in _entry_shows(self.config_entry)
+                    }
+                    self._pending_candidates = [
+                        item for item in candidates if item.tvmaze_id not in followed
+                    ]
                     candidate = _automatic_candidate(query, candidates)
-                    if candidate is not None:
+                    if not self._pending_candidates:
+                        errors["base"] = "duplicate_resolved_show"
+                    elif candidate is not None and candidate.tvmaze_id not in followed:
                         return self._finish_add(candidate)
-                    return self._candidate_form("add_select")
+                    else:
+                        return self._candidate_form("add_select")
         return self.async_show_form(
             step_id="add_show",
             data_schema=_single_show_schema(user_input),
@@ -284,7 +412,7 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
         if current_show is None:
             return await self.async_step_change_match()
         errors: dict[str, str] = {}
-        placeholders = {"current_show": current_show.canonical_name}
+        placeholders = {"current_show": current_show.label}
         defaults = {CONF_SHOW_NAME: current_show.entered_name}
         if user_input is not None:
             query = str(user_input[CONF_SHOW_NAME]).strip()
@@ -297,8 +425,15 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
                     placeholders["title"] = query
                 else:
                     self._pending_query = query
-                    self._pending_candidates = candidates
-                    return self._candidate_form("change_match_select")
+                    followed = {
+                        show.tvmaze_id for show in _entry_shows(self.config_entry)
+                    } - {current_show.tvmaze_id}
+                    self._pending_candidates = [
+                        item for item in candidates if item.tvmaze_id not in followed
+                    ]
+                    if self._pending_candidates:
+                        return self._candidate_form("change_match_select")
+                    errors["base"] = "duplicate_resolved_show"
         return self.async_show_form(
             step_id="change_match_search",
             data_schema=_single_show_schema(user_input or defaults),
@@ -325,21 +460,63 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
             return self._candidate_form(
                 "change_match_select", {"base": "invalid_selection"}
             )
-        current = list(_entry_shows(self.config_entry))
-        if any(
-            show.tvmaze_id == candidate.tvmaze_id
+        self._replacement = candidate.as_configured_show(self._pending_query)
+        if candidate.tvmaze_id == self._change_show_id:
+            return self._finish_change()
+        return await self.async_step_confirm_change()
+
+    async def async_step_confirm_change(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Show the identity change and known affected references before saving."""
+        current = self._change_show()
+        if current is None or self._replacement is None:
+            return await self.async_step_init()
+        if user_input is not None:
+            if user_input.get("confirm_device_change") is True:
+                return self._finish_change()
+            return await self.async_step_init()
+        references = affected_references(self.hass, current.tvmaze_id)
+        return self.async_show_form(
+            step_id="confirm_change",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        "confirm_device_change", default=False
+                    ): selector.BooleanSelector(),
+                }
+            ),
+            description_placeholders={
+                "old_show": _preview_text(current.label),
+                "new_show": _preview_text(self._replacement.label),
+                "references": ", ".join(_preview_text(ref) for ref in references)
+                or "—",
+            },
+        )
+
+    def _finish_change(self) -> ConfigFlowResult:
+        current = _entry_shows(self.config_entry)
+        assert self._replacement is not None
+        previous = self._change_show()
+        if not previous or any(
+            show.tvmaze_id == self._replacement.tvmaze_id
             and show.tvmaze_id != self._change_show_id
             for show in current
         ):
-            return self._candidate_form(
-                "change_match_select", {"base": "duplicate_resolved_show"}
+            return self.async_show_form(
+                step_id="change_match_search",
+                data_schema=_single_show_schema({CONF_SHOW_NAME: self._pending_query}),
+                description_placeholders={
+                    "current_show": previous.label if previous else "—"
+                },
+                errors={"base": "invalid_selection"},
             )
-        replacement = candidate.as_configured_show(self._pending_query)
-        shows = tuple(
-            replacement if show.tvmaze_id == self._change_show_id else show
-            for show in current
+        return self._save_options(
+            tuple(
+                self._replacement if show.tvmaze_id == self._change_show_id else show
+                for show in current
+            )
         )
-        return self._save_options(shows)
 
     async def async_step_poll_interval(
         self, user_input: dict[str, Any] | None = None
@@ -348,12 +525,14 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
         errors: dict[str, str] = {}
         current = _entry_poll_interval(self.config_entry)
         if user_input is not None:
-            interval = int(user_input[CONF_POLL_INTERVAL])
+            interval = user_input[CONF_POLL_INTERVAL]
             error = _poll_interval_error(interval)
             if error:
                 errors[CONF_POLL_INTERVAL] = error
             else:
-                return self._save_options(_entry_shows(self.config_entry), interval)
+                return self._save_options(
+                    _entry_shows(self.config_entry), int(interval)
+                )
         return self.async_show_form(
             step_id="poll_interval",
             data_schema=_poll_interval_schema(user_input, current),
@@ -393,11 +572,17 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
 
     def _finish_add(self, candidate: ShowSearchCandidate) -> ConfigFlowResult:
         current = _entry_shows(self.config_entry)
-        if len(current) >= MAX_SHOWS:
-            return self._candidate_form("add_select", {"base": "too_many_shows"})
-        if candidate.tvmaze_id in {show.tvmaze_id for show in current}:
-            return self._candidate_form(
-                "add_select", {"base": "duplicate_resolved_show"}
+        if len(current) >= MAX_SHOWS or candidate.tvmaze_id in {
+            show.tvmaze_id for show in current
+        }:
+            return self.async_show_form(
+                step_id="add_show",
+                data_schema=_single_show_schema({CONF_SHOW_NAME: self._pending_query}),
+                errors={
+                    "base": "too_many_shows"
+                    if len(current) >= MAX_SHOWS
+                    else "duplicate_resolved_show"
+                },
             )
         assert self._pending_query is not None
         return self._save_options(
@@ -467,21 +652,25 @@ def _single_show_schema(values: dict[str, Any] | None) -> vol.Schema:
     )
 
 
+def _candidate_selector(
+    candidates: list[ShowSearchCandidate],
+) -> selector.SelectSelector:
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=[
+                selector.SelectOptionDict(
+                    value=str(candidate.tvmaze_id), label=candidate.label
+                )
+                for candidate in candidates
+            ],
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
+
+
 def _candidate_schema(candidates: list[ShowSearchCandidate]) -> vol.Schema:
     return vol.Schema(
-        {
-            vol.Required(CONF_CANDIDATE_ID): selector.SelectSelector(
-                selector.SelectSelectorConfig(
-                    options=[
-                        selector.SelectOptionDict(
-                            value=str(candidate.tvmaze_id), label=candidate.label
-                        )
-                        for candidate in candidates
-                    ],
-                    mode=selector.SelectSelectorMode.DROPDOWN,
-                )
-            )
-        }
+        {vol.Required(CONF_CANDIDATE_ID): _candidate_selector(candidates)}
     )
 
 
@@ -492,7 +681,7 @@ def _show_choice_schema(shows: tuple[ConfiguredShow, ...]) -> vol.Schema:
                 selector.SelectSelectorConfig(
                     options=[
                         selector.SelectOptionDict(
-                            value=str(show.tvmaze_id), label=show.canonical_name
+                            value=str(show.tvmaze_id), label=show.label
                         )
                         for show in sorted(
                             shows,
@@ -529,14 +718,7 @@ def _poll_interval_schema(values: dict[str, Any] | None, current: int) -> vol.Sc
 
 
 def _normalise_names(raw: str) -> tuple[list[str], str | None]:
-    names: list[str] = []
-    seen: set[str] = set()
-    for line in raw.splitlines():
-        name = line.strip()
-        folded = name.casefold()
-        if name and folded not in seen:
-            seen.add(folded)
-            names.append(name)
+    names = [name for line in raw.splitlines() if (name := line.strip())]
     if not names:
         return [], "no_shows"
     if len(names) > MAX_SHOWS:
@@ -590,7 +772,7 @@ def _entry_poll_interval(entry: ConfigEntry) -> int:
     return int(entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_HOURS))
 
 
-def _poll_interval_error(interval: int) -> str | None:
+def _poll_interval_error(interval: float) -> str | None:
     if interval < MIN_POLL_INTERVAL_HOURS:
         return "poll_interval_too_short"
     if interval > MAX_POLL_INTERVAL_HOURS:

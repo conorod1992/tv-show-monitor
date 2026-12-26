@@ -26,7 +26,7 @@ from .const import (
     MAX_SHOWS,
     ConfiguredShow,
 )
-from .management import async_reload_options
+from .management import affected_references, async_reload_options
 from .pacing import request_pacer
 from .schedule_websocket import async_register_schedule_commands
 
@@ -68,7 +68,7 @@ def websocket_config(
             msg["id"], "not_configured", "TV Show Monitor is not configured"
         )
         return
-    connection.send_result(msg["id"], _config_payload(entry))
+    connection.send_result(msg["id"], _config_payload(hass, entry))
 
 
 @require_admin
@@ -196,13 +196,16 @@ async def websocket_add(
         return
     shows = (*current, candidate.as_configured_show(query))
     reloaded = await _async_replace_shows(hass, entry, shows)
-    connection.send_result(msg["id"], {**_config_payload(entry), "reloaded": reloaded})
+    connection.send_result(
+        msg["id"], {**_config_payload(hass, entry), "reloaded": reloaded}
+    )
 
 
 @require_admin
 @websocket_command(
     {
         vol.Required("type"): WS_CHANGE_MATCH,
+        vol.Optional("confirm_device_change"): bool,
         vol.Required("old_tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
         vol.Required("tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
         vol.Required("query"): vol.All(str, vol.Length(min=1, max=100)),
@@ -270,13 +273,24 @@ async def websocket_change_match(
         )
         return
 
+    if old_id != selected_id and msg.get("confirm_device_change") is not True:
+        connection.send_error(
+            msg["id"],
+            "confirmation_required",
+            "Confirm the device change and review automation and card references.",
+        )
+        return
     replacement = candidate.as_configured_show(query)
     shows = tuple(replacement if show.tvmaze_id == old_id else show for show in current)
     if shows == current:
-        connection.send_result(msg["id"], {**_config_payload(entry), "reloaded": True})
+        connection.send_result(
+            msg["id"], {**_config_payload(hass, entry), "reloaded": True}
+        )
         return
     reloaded = await _async_replace_shows(hass, entry, shows)
-    connection.send_result(msg["id"], {**_config_payload(entry), "reloaded": reloaded})
+    connection.send_result(
+        msg["id"], {**_config_payload(hass, entry), "reloaded": reloaded}
+    )
 
 
 @require_admin
@@ -308,7 +322,9 @@ async def websocket_remove(
 
     shows = tuple(show for show in current if show.tvmaze_id != tvmaze_id)
     reloaded = await _async_replace_shows(hass, entry, shows)
-    connection.send_result(msg["id"], {**_config_payload(entry), "reloaded": reloaded})
+    connection.send_result(
+        msg["id"], {**_config_payload(hass, entry), "reloaded": reloaded}
+    )
 
 
 def _entry(hass: HomeAssistant) -> ConfigEntry | None:
@@ -340,11 +356,18 @@ async def _async_replace_shows(
     return await async_reload_options(hass, entry, options)
 
 
-def _config_payload(entry: ConfigEntry) -> dict[str, Any]:
+def _config_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
     """Return frontend-safe management configuration."""
     shows = _entry_shows(entry)
     return {
-        "shows": [show.as_dict() for show in shows],
+        "shows": [
+            {
+                **show.as_dict(),
+                "label": show.label,
+                "references": affected_references(hass, show.tvmaze_id),
+            }
+            for show in shows
+        ],
         "show_count": len(shows),
         "max_shows": MAX_SHOWS,
     }

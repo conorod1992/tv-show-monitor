@@ -103,7 +103,10 @@ async def test_title_search_candidates_include_disambiguation_metadata():
     assert results[0].network == "NBC"
     assert results[0].country == "United States"
     assert results[0].status == "Ended"
-    assert results[0].label == "The Office — 2005 · United States · NBC · Ended"
+    assert (
+        results[0].label
+        == "The Office (2005, NBC, United States) · TVmaze #526 · Ended"
+    )
 
 
 async def test_no_title_search_results():

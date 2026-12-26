@@ -213,6 +213,7 @@ async def test_websocket_rematch_replaces_entity_device_and_cache(
         await client.send_json_auto_id(
             {
                 "type": WS_CHANGE_MATCH,
+                "confirm_device_change": True,
                 "old_tvmaze_id": 216,
                 "tvmaze_id": 4,
                 "query": "Severance revised",

@@ -190,6 +190,7 @@ def _show_payload(
     return {
         "id": show.tvmaze_id,
         "name": show.canonical_name,
+        "label": show.label,
         "url": show.show_url,
         "entity_id": entity_id,
         "image": state.show_image_url,

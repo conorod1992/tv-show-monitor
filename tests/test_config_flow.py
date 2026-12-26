@@ -114,10 +114,16 @@ async def test_setup_multiple_titles_only_prompts_for_ambiguous_one(hass):
             context={"source": config_entries.SOURCE_USER},
             data={CONF_SHOW_NAMES: "Severance\nThe Office"},
         )
-        assert result["step_id"] == "select_show"
+        assert result["step_id"] == "review"
+        assert result["description_placeholders"]["pending"] == "1"
+        assert not hass.config_entries.async_entries(DOMAIN)
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+        assert result["step_id"] == "edit_import"
         result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {CONF_CANDIDATE_ID: "526"}
+            result["flow_id"], {CONF_SHOW_NAME: "The Office", CONF_CANDIDATE_ID: "526"}
         )
+        assert result["step_id"] == "review"
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert [show["tvmaze_id"] for show in result["data"][CONF_SHOWS]] == [216, 526]
 
@@ -163,7 +169,7 @@ async def test_already_configured(hass, severance):
         TVMazeClient,
         "async_search_shows",
         AsyncMock(return_value=[candidate(216, "Severance")]),
-    ):
+    ) as search:
         result = await hass.config_entries.flow.async_init(
             DOMAIN,
             context={"source": config_entries.SOURCE_USER},
@@ -171,6 +177,7 @@ async def test_already_configured(hass, severance):
         )
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "already_configured"
+    search.assert_not_awaited()
 
 
 async def test_options_start_with_management_menu(hass, severance):
@@ -310,6 +317,13 @@ async def test_change_match_replaces_only_selected_show(hass, severance):
         assert result["step_id"] == "change_match_select"
         result = await hass.config_entries.options.async_configure(
             result["flow_id"], {CONF_CANDIDATE_ID: "777"}
+        )
+        assert result["step_id"] == "confirm_change"
+        assert "#216" in result["description_placeholders"]["old_show"]
+        assert "#777" in result["description_placeholders"]["new_show"]
+        assert entry.options[CONF_SHOWS][0]["tvmaze_id"] == 216
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], {"confirm_device_change": True}
         )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert [show["tvmaze_id"] for show in result["data"][CONF_SHOWS]] == [777, 2]

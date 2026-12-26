@@ -69,6 +69,21 @@ class ConfiguredShow:
     canonical_name: str
     entered_name: str
     show_url: str | None = None
+    premiered: str | None = None
+    network: str | None = None
+    country: str | None = None
+
+    @property
+    def label(self) -> str:
+        """Identify an edition even for legacy records or identical titles."""
+        parts = (
+            self.premiered[:4] if self.premiered else None,
+            self.network,
+            self.country,
+        )
+        details = ", ".join(part for part in parts if part)
+        suffix = f" ({details})" if details else ""
+        return f"{self.canonical_name}{suffix} · TVmaze #{self.tvmaze_id}"
 
     def as_dict(self) -> dict[str, Any]:
         """Return a serialisable representation."""
@@ -82,6 +97,9 @@ class ConfiguredShow:
             canonical_name=str(value["canonical_name"]),
             entered_name=str(value["entered_name"]),
             show_url=str(value["show_url"]) if value.get("show_url") else None,
+            premiered=_optional_str(value.get("premiered")),
+            network=_optional_str(value.get("network")),
+            country=_optional_str(value.get("country")),
         )
 
 

@@ -138,6 +138,7 @@ class TVShowNextEpisodeSensor(TVShowMonitorEntity, SensorEntity):
             "tv_show_monitor_entity": True,
             "tvmaze_show_id": result.show.tvmaze_id,
             "show_name": result.show.canonical_name,
+            "show_label": result.show.label,
             "show_url": result.show.show_url,
             "show_status": state.show_status,
             "ended_date": state.ended_date,

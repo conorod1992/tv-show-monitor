@@ -61,21 +61,21 @@ class ShowSearchCandidate:
 
     def as_configured_show(self, entered_name: str) -> ConfiguredShow:
         """Convert this candidate into persistent configuration."""
-        return ConfiguredShow(self.tvmaze_id, self.name, entered_name, self.url)
+        return ConfiguredShow(
+            self.tvmaze_id,
+            self.name,
+            entered_name,
+            self.url,
+            self.premiered,
+            self.network,
+            self.country,
+        )
 
     @property
     def label(self) -> str:
         """Return a compact human-readable candidate label."""
-        details: list[str] = []
-        if self.premiered:
-            details.append(self.premiered[:4])
-        if self.country:
-            details.append(self.country)
-        if self.network:
-            details.append(self.network)
-        if self.status:
-            details.append(self.status)
-        return f"{self.name} — {' · '.join(details)}" if details else self.name
+        label = self.as_configured_show(self.name).label
+        return f"{label} · {self.status}" if self.status else label
 
 
 class TVMazeClient:
