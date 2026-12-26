@@ -6,11 +6,11 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.components.labs import async_update_preview_feature
+from homeassistant.components.labs.const import LABS_DATA
 from homeassistant.components.websocket_api.automation import (
     async_get_triggers_for_target,
 )
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import trigger
 from homeassistant.helpers.translation import async_get_translations
@@ -21,6 +21,7 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 from custom_components.tv_show_monitor.api import TVMazeError
+from custom_components.tv_show_monitor.compat import lookup_device
 from custom_components.tv_show_monitor.const import (
     AGGREGATE_ID_PREFIX,
     CONF_SHOWS,
@@ -72,9 +73,10 @@ async def test_schedule_automation_discovery_delivery_and_lifecycle(
 
     client.async_get_show_schedule.side_effect = fetch
     assert await async_setup_component(hass, "labs", {})
-    await async_update_preview_feature(
-        hass, "automation", "new_triggers_conditions", True
-    )
+    if "automation.new_triggers_conditions" in hass.data[LABS_DATA].preview_features:
+        await async_update_preview_feature(
+            hass, "automation", "new_triggers_conditions", True
+        )
     assert await async_setup_component(hass, "automation", {})
     named, generic, filtered = [], [], []
 
@@ -101,11 +103,10 @@ async def test_schedule_automation_discovery_delivery_and_lifecycle(
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        devices = dr.async_get(hass)
-        device = devices.async_get_device(
-            identifiers={(DOMAIN, f"schedule:{entry.entry_id}")}
+        device = lookup_device(
+            hass, (DOMAIN, f"schedule:{entry.entry_id}"), entry.entry_id
         )
-        show_device = devices.async_get_device(identifiers={(DOMAIN, "216")})
+        show_device = lookup_device(hass, (DOMAIN, "216"), entry.entry_id)
         event_entity = er.async_get(hass).async_get_entity_id(
             "event", DOMAIN, f"{AGGREGATE_ID_PREFIX}{entry.entry_id}_events"
         )
@@ -215,6 +216,8 @@ async def test_schedule_automation_discovery_delivery_and_lifecycle(
         await refresh()
         assert [row["event_type"] for row in named] == ["new_episodes_scheduled"]
         assert [ep["episode_id"] for ep in named[0]["episodes"]] == [300, 301]
+        assert named[0]["episode_count"] == 2
+        assert generic[0]["episodes"] == named[0]["episodes"]
         await tick(start + timedelta(hours=1))
         assert len(named) == 1
         await tick(airing)

@@ -25,10 +25,24 @@ jobs:
           cache: pip
       - run: python scripts/set_release_version.py --check
       - run: python -m pip install -r requirements_test.txt
+      - run: python -m pip check
       - run: ruff format --check .
       - run: ruff check .
       - run: mypy custom_components/tv_show_monitor
       - run: pytest --cov=custom_components.tv_show_monitor --cov-report=term-missing
+
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: python -m pip install -r requirements_test_october.txt
+      - run: python -m pip check
+      - run: mypy custom_components/tv_show_monitor
+      - run: python -m pytest --tb=short
 
   hassfest:
     runs-on: ubuntu-latest

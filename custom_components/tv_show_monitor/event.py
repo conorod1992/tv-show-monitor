@@ -34,6 +34,9 @@ async def async_setup_entry(
 class TVShowMonitorEvents(EventEntity):
     """Expose occurrences through Home Assistant's Event received trigger."""
 
+    # Keep the grouped data for live automations, but avoid Recorder's 16 KiB
+    # state attribute limit. The count and show remain available in history.
+    _unrecorded_attributes = frozenset({"episodes"})
     _attr_has_entity_name = True
     _attr_translation_key = "events"
 

@@ -8,7 +8,6 @@ from typing import ClassVar, cast
 from homeassistant.const import CONF_OPTIONS, CONF_TARGET
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.target import (
@@ -18,7 +17,7 @@ from homeassistant.helpers.target import (
 from homeassistant.helpers.trigger import Trigger, TriggerActionRunner, TriggerConfig
 from homeassistant.helpers.typing import ConfigType
 
-from .compat import vol
+from .compat import lookup_device, vol
 from .const import (
     DOMAIN,
     EPISODE_STARTS_AIRING,
@@ -63,8 +62,8 @@ class ScheduleTrigger(Trigger):
             return True
         selected = async_extract_referenced_entity_ids(self._hass, self._target)
         registry = er.async_get(self._hass)
-        aggregate = dr.async_get(self._hass).async_get_device(
-            identifiers={(DOMAIN, f"schedule:{entry_id}")}
+        aggregate = lookup_device(
+            self._hass, (DOMAIN, f"schedule:{entry_id}"), entry_id
         )
         device_ids = {show_device_id}
         if aggregate is not None:
@@ -89,8 +88,8 @@ class ScheduleTrigger(Trigger):
                 status_filter and data.get("new_status") != status_filter
             ):
                 return
-            show_device = dr.async_get(self._hass).async_get_device(
-                identifiers={(DOMAIN, str(data["tvmaze_show_id"]))}
+            show_device = lookup_device(
+                self._hass, (DOMAIN, str(data["tvmaze_show_id"])), entry_id
             )
             device_id = show_device.id if show_device is not None else None
             if (

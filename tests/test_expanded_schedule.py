@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -14,6 +13,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
+from custom_components.tv_show_monitor.compat import lookup_device
 from custom_components.tv_show_monitor.const import (
     AGGREGATE_ID_PREFIX,
     CONF_SHOWS,
@@ -115,11 +115,9 @@ async def test_same_time_episodes_aggregate_reload_and_incomplete_list(
         assert hass.states.get(today_id).state == "3"
         assert hass.states.get(next_id).attributes["device_class"] == "timestamp"
         assert hass.states.get(entity("episodes_recent")) is None
-        device_id = (
-            dr.async_get(hass)
-            .async_get_device(identifiers={(DOMAIN, f"schedule:{entry.entry_id}")})
-            .id
-        )
+        device_id = lookup_device(
+            hass, (DOMAIN, f"schedule:{entry.entry_id}"), entry.entry_id
+        ).id
         assert len(today_events) == 3
         assert await hass.config_entries.async_reload(entry.entry_id)
         await hass.async_block_till_done()

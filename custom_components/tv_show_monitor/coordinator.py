@@ -432,6 +432,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                             {
                                 "tvmaze_show_id": show.tvmaze_id,
                                 "show_name": show.canonical_name,
+                                "episode_count": len(additions),
                                 "episodes": additions,
                             },
                             refreshed_at,
