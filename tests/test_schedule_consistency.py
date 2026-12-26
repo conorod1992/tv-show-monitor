@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.helpers import entity_registry as er
@@ -26,7 +26,10 @@ from custom_components.tv_show_monitor.const import (
 )
 from custom_components.tv_show_monitor.query import SERVICE_QUERY, show_entity_id
 from custom_components.tv_show_monitor.rate_limited_api import RateLimitedTVMazeClient
-from custom_components.tv_show_monitor.schedule_websocket import WS_SCHEDULE
+from custom_components.tv_show_monitor.schedule_websocket import (
+    WS_SCHEDULE,
+    websocket_schedule,
+)
 from custom_components.tv_show_monitor.websocket_api import _async_replace_shows
 from tests.test_api import FakeResponse, FakeSession
 
@@ -367,31 +370,34 @@ async def test_failed_managed_setup_removes_panel(hass, monitor, severance):
     assert await hass.config_entries.async_reload(entry.entry_id)
 
 
-async def test_reminder_stream_advances_after_delivery(
-    hass, monitor, freezer, hass_ws_client, episode
-):
+async def test_reminder_stream_advances_after_delivery(hass, monitor, freezer, episode):
     entry, fetch = monitor
     await start(hass, entry)
-    ws = await hass_ws_client(hass)
-    await ws.send_json_auto_id({"type": WS_SCHEDULE})
-    assert (await ws.receive_json())["success"]
-    reminder = (await ws.receive_json())["event"]["shows"][0]["reminder"]
-    assert reminder == {
-        "status": "scheduled",
-        "at": (T + timedelta(minutes=30)).isoformat(),
-        "lead_minutes": 30,
-        "episode_id": episode.episode_id,
-        "requires_refresh": False,
-    }
-    await tick(hass, freezer, 0.5)
-    assert (await ws.receive_json())["event"]["shows"][0]["reminder"][
-        "status"
-    ] == "leads_passed"
-    await tick(hass, freezer, 1)
-    assert (await ws.receive_json())["event"]["shows"][0]["reminder"][
-        "status"
-    ] == "not_scheduled"
-    assert fetch.await_count == 1
+    # Advancing the clock by 30 minutes at once also runs aiohttp heartbeat
+    # timeouts. Exercise the real subscription with an in-process transport.
+    ws = MagicMock(subscriptions={})
+    ws.user.permissions.check_entity.return_value = True
+    websocket_schedule(hass, ws, {"id": 1, "type": WS_SCHEDULE})
+
+    def latest():
+        return ws.send_event.call_args.args[1]["shows"][0]["reminder"]
+
+    try:
+        assert latest() == {
+            "status": "scheduled",
+            "at": (T + timedelta(minutes=30)).isoformat(),
+            "lead_minutes": 30,
+            "episode_id": episode.episode_id,
+            "requires_refresh": False,
+        }
+        await tick(hass, freezer, 0.5)
+        assert latest()["status"] == "leads_passed"
+        await tick(hass, freezer, 1)
+        assert latest()["status"] == "not_scheduled"
+        assert ws.send_event.call_count == 3
+        assert fetch.await_count == 1
+    finally:
+        ws.subscriptions.pop(1)()
 
 
 async def test_reminder_explains_eligibility(hass, monitor, episode):
