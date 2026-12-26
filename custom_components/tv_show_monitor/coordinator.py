@@ -33,6 +33,8 @@ from .const import (
     EVENT_SCHEDULE_CHANGED,
     EVENT_STATUS_CHANGED,
     MAX_EVENT_KEYS,
+    MAX_RECENT_EPISODES,
+    MAX_UPCOMING_EPISODES,
     MISSING_SHOW_404_THRESHOLD,
     NEW_EPISODES_SCHEDULED,
     REMINDER_LEADS,
@@ -74,6 +76,9 @@ MAX_CONCURRENT_REQUESTS = 5
 AIRING_EVENT_CATCH_UP_WINDOW = timedelta(hours=6)
 AIRING_TRIGGER_GRACE = timedelta(minutes=2)
 REMINDER_TIMER_GRACE = timedelta(minutes=2)
+# Each cached episode and the separate next pointer can be checked again
+# for both today's announcement and an airing missed during downtime.
+_CATCH_UP_RESERVE = 2 * (MAX_RECENT_EPISODES + MAX_UPCOMING_EPISODES + 1)
 UTC_ZONE = ZoneInfo("UTC")
 
 
@@ -532,7 +537,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                         if latest.has_successful_value
                         else refreshed_at.isoformat()
                     ),
-                    delivered_events=tuple(delivered)[-MAX_EVENT_KEYS:],
+                    delivered_events=_limit_delivery_history(tuple(delivered)),
                     episode_today_fired_key=(
                         latest.episode_today_fired_key
                         if latest.episode_today_fired_key == today_key
@@ -785,17 +790,21 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
     ) -> bool:
         """Allow small timer delays while running, with no startup catch-up."""
         state = self._states[show.tvmaze_id]
-        changed = False
+        sent = []
         for due, episode, lead, key in self._reminder_deadlines(state, now):
             if max(deadline, now - REMINDER_TIMER_GRACE) <= due <= now:
                 self.hass.bus.async_fire(
                     EVENT_EPISODE_REMINDER,
                     {**_episode_event_data(show, state, episode), "lead_minutes": lead},
                 )
-                state = _with_delivered_event(state, key)
-                changed = True
-        self._states[show.tvmaze_id] = state
-        return changed
+                sent.append(key)
+        if not sent:
+            return False
+        self._states[show.tvmaze_id] = replace(
+            state,
+            delivered_events=_limit_delivery_history((*state.delivered_events, *sent)),
+        )
+        return True
 
     def _emit_episode_event(
         self,
@@ -835,7 +844,12 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 )
             ):
                 self._publish_occurrence(EPISODE_STARTS_AIRING, data, stamp)
-        current = _with_delivered_event(current, delivery_key)
+        current = replace(
+            current,
+            delivered_events=_limit_delivery_history(
+                (*current.delivered_events, delivery_key)
+            ),
+        )
         if (
             current.episode is not None
             and current.episode.episode_id == episode.episode_id
@@ -1073,10 +1087,19 @@ def _normalize_delivery_markers(state: LastKnownState) -> LastKnownState:
     )
 
 
-def _with_delivered_event(state: LastKnownState, key: str) -> LastKnownState:
-    return replace(
-        state, delivered_events=(*state.delivered_events, key)[-MAX_EVENT_KEYS:]
-    )
+def _limit_delivery_history(keys: tuple[str, ...]) -> tuple[str, ...]:
+    """Keep replay protection when a season has many reminder timings."""
+    if len(keys) <= MAX_EVENT_KEYS:
+        return keys
+    # Missed reminder deadlines are never replayed on startup. Reclaim old
+    # reminder slots before evicting events that Core may still catch up.
+    prefix = f"{EVENT_EPISODE_REMINDER}:"
+    reminders = [key for key in keys if key.startswith(prefix)]
+    limit = MAX_EVENT_KEYS - _CATCH_UP_RESERVE
+    if len(reminders) > limit:
+        expired = set(reminders[: len(reminders) - limit])
+        keys = tuple(key for key in keys if key not in expired)
+    return keys[-MAX_EVENT_KEYS:]
 
 
 def _episode_event_data(

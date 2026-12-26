@@ -21,7 +21,10 @@ from custom_components.tv_show_monitor.const import (
     DOMAIN,
     EVENT_EPISODE_AIRING,
     EVENT_EPISODE_REMINDER,
+    EVENT_EPISODE_TODAY,
     EVENT_SCHEDULE_CHANGED,
+    MAX_EVENT_KEYS,
+    MAX_UPCOMING_EPISODES,
     ShowScheduleInfo,
 )
 from custom_components.tv_show_monitor.query import SERVICE_QUERY, show_entity_id
@@ -427,3 +430,52 @@ async def test_reminder_explains_eligibility(hass, monitor, episode):
     assert coordinator.next_reminder(216, T)["requires_refresh"]
     coordinator._reminder_leads = ()
     assert status() == "disabled"
+
+
+async def test_season_release_leads_do_not_evict_daily_events(
+    hass, freezer, monitor, episode
+):
+    """Multiple leads must leave room for events replayable on reload."""
+    entry, fetch = monitor
+    leads = [360, 120, 60, 30, 15, 5]
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_REMINDER_LEADS: [str(i) for i in leads]}
+    )
+    stamp = T + timedelta(hours=13)
+    rows = tuple(
+        replace(
+            episode,
+            episode_id=300 + i,
+            number=i + 1,
+            air_date=stamp.date().isoformat(),
+            air_time="08:00",
+            air_stamp=stamp.isoformat(),
+        )
+        for i in range(MAX_UPCOMING_EPISODES)
+    )
+    fetch.return_value = ShowScheduleInfo("Running", rows[0], None, episode_list=rows)
+    today = async_capture_events(hass, EVENT_EPISODE_TODAY)
+    reminders = async_capture_events(hass, EVENT_EPISODE_REMINDER)
+    airings = async_capture_events(hass, EVENT_EPISODE_AIRING)
+    coordinator = await start(hass, entry)
+    await tick(hass, freezer, 5)  # Midnight
+    assert len(today) == len(rows)
+    for lead in leads:
+        await tick(hass, freezer, 13 - lead / 60)
+    assert len(coordinator.persisted_state(216).delivered_events) <= MAX_EVENT_KEYS
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    await tick(hass, freezer, 13)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    for events in (today, airings):
+        assert sorted(event.data["episode_id"] for event in events) == [
+            row.episode_id for row in rows
+        ]
+    assert sorted(
+        (event.data["episode_id"], event.data["lead_minutes"]) for event in reminders
+    ) == sorted((row.episode_id, lead) for row in rows for lead in leads)
+    assert (
+        len(entry.runtime_data.coordinator.persisted_state(216).delivered_events)
+        <= MAX_EVENT_KEYS
+    )
