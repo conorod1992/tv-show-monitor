@@ -26,6 +26,7 @@ from .const import (
 )
 from .coordinator import TVShowMonitorCoordinator
 from .entity import TVShowMonitorEntity
+from .schedule import episode_stamp
 
 
 async def async_setup_entry(
@@ -173,6 +174,7 @@ class TVShowNextEpisodeSensor(TVShowMonitorEntity, SensorEntity):
                     "air_time": episode.air_time,
                     "air_stamp": episode.air_stamp,
                     "next_airing": episode.air_stamp,
+                    "airtime_confirmed": episode_stamp(episode) is not None,
                     "runtime": episode.runtime,
                     "episode_url": episode.url,
                 }

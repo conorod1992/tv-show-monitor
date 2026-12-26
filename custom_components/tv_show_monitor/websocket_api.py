@@ -26,6 +26,7 @@ from .const import (
     MAX_SHOWS,
     ConfiguredShow,
 )
+from .pacing import request_pacer
 from .schedule_websocket import async_register_schedule_commands
 
 _LOGGER = logging.getLogger(__name__)
@@ -95,7 +96,7 @@ async def websocket_search(
         connection.send_error(msg["id"], "invalid_query", "Enter a show title")
         return
 
-    client = TVMazeClient(async_get_clientsession(hass))
+    client = TVMazeClient(async_get_clientsession(hass), request_pacer(hass))
     try:
         candidates = await client.async_search_shows(query)
     except TVMazeError as err:
@@ -157,7 +158,7 @@ async def websocket_add(
         connection.send_error(msg["id"], "invalid_query", "Enter a show title")
         return
 
-    client = TVMazeClient(async_get_clientsession(hass))
+    client = TVMazeClient(async_get_clientsession(hass), request_pacer(hass))
     try:
         candidates = await client.async_search_shows(query)
     except TVMazeError as err:
@@ -231,7 +232,7 @@ async def websocket_change_match(
         connection.send_error(msg["id"], "unknown_show", "That show is not configured")
         return
 
-    client = TVMazeClient(async_get_clientsession(hass))
+    client = TVMazeClient(async_get_clientsession(hass), request_pacer(hass))
     try:
         candidates = await client.async_search_shows(query)
     except TVMazeError as err:

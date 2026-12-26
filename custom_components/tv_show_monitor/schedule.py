@@ -120,6 +120,25 @@ def bounded_episodes(
     )
 
 
+def confirmed_date_only_progression(
+    old: EpisodeInfo | None, schedule: ShowScheduleInfo, now: datetime, zone: ZoneInfo
+) -> bool:
+    """A verified previous pointer can advance without an exact airing time."""
+    previous = schedule.previous_episode
+    return (
+        old is not None
+        and previous is not None
+        and old.episode_id == previous.episode_id
+        and old.air_date == previous.air_date == now.astimezone(zone).date().isoformat()
+        and episode_stamp(old) is None
+        and episode_stamp(previous) is None
+        and (
+            schedule.next_episode is None
+            or schedule.next_episode.episode_id != old.episode_id
+        )
+    )
+
+
 def reconcile_episode_cache(
     state: LastKnownState,
     schedule: ShowScheduleInfo,
@@ -145,7 +164,14 @@ def reconcile_episode_cache(
     if next_episode is not None:
         episodes[next_episode.episode_id] = next_episode
         unconfirmed.discard(next_episode.episode_id)
-    elif state.episode is not None and not has_aired(state.episode, now, zone):
+    elif (
+        state.episode is not None
+        and not has_aired(state.episode, now, zone)
+        and not (
+            verified
+            and confirmed_date_only_progression(state.episode, schedule, now, zone)
+        )
+    ):
         unconfirmed.add(state.episode.episode_id)
 
     # Preserve ordinary progression, even when only the previous pointer

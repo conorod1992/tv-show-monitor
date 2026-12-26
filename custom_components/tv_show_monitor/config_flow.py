@@ -30,6 +30,7 @@ from .const import (
     REMINDER_LEADS,
     ConfiguredShow,
 )
+from .pacing import request_pacer
 
 _LOGGER = logging.getLogger(__name__)
 CONF_CANDIDATE_ID = "candidate_id"
@@ -546,7 +547,7 @@ def _normalise_names(raw: str) -> tuple[list[str], str | None]:
 async def _async_search_candidates(
     hass: Any, query: str
 ) -> tuple[list[ShowSearchCandidate], str | None]:
-    client = TVMazeClient(async_get_clientsession(hass))
+    client = TVMazeClient(async_get_clientsession(hass), request_pacer(hass))
     try:
         candidates = await client.async_search_shows(query)
     except TVMazeError as err:

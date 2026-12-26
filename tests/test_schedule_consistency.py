@@ -1,0 +1,222 @@
+"""Regression tests for the shared schedule, service and event rules."""
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_capture_events,
+    async_fire_time_changed,
+)
+
+from custom_components.tv_show_monitor.api import TVMazeError
+from custom_components.tv_show_monitor.const import (
+    AGGREGATE_ID_PREFIX,
+    CONF_REMINDER_LEADS,
+    CONF_SHOWS,
+    DOMAIN,
+    EVENT_EPISODE_AIRING,
+    EVENT_SCHEDULE_CHANGED,
+    ShowScheduleInfo,
+)
+from custom_components.tv_show_monitor.query import SERVICE_QUERY, show_entity_id
+from custom_components.tv_show_monitor.rate_limited_api import RateLimitedTVMazeClient
+from tests.test_api import FakeResponse, FakeSession
+
+T = datetime(2026, 10, 12, 19, tzinfo=UTC)
+
+
+@pytest.fixture
+async def monitor(hass, freezer, severance, episode):
+    freezer.move_to(T)
+    await hass.config.async_set_time_zone("UTC")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_SHOWS: [severance.as_dict()]},
+        options={CONF_REMINDER_LEADS: ["30"]},
+    )
+    entry.add_to_hass(hass)
+    client = AsyncMock()
+    client.async_get_show_schedule.return_value = ShowScheduleInfo(
+        "Running", episode, None, episode_list=(episode,)
+    )
+    with patch(
+        "custom_components.tv_show_monitor.RateLimitedTVMazeClient", return_value=client
+    ):
+        yield entry, client.async_get_show_schedule
+        if entry.state.value == "loaded":
+            await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def start(hass, entry):
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry.runtime_data.coordinator
+
+
+async def query(hass, period, **options):
+    return await hass.services.async_call(
+        DOMAIN,
+        SERVICE_QUERY,
+        {"period": period, **options},
+        blocking=True,
+        return_response=True,
+    )
+
+
+async def tick(hass, freezer, hours):
+    now = T + timedelta(hours=hours)
+    freezer.move_to(now)
+    async_fire_time_changed(hass, now)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+
+def aggregate(hass, entry, metric):
+    key = f"{AGGREGATE_ID_PREFIX}{entry.entry_id}_{metric}"
+    return hass.states.get(
+        er.async_get(hass).async_get_entity_id("sensor", DOMAIN, key)
+    ).state
+
+
+async def test_explicit_withdrawal(hass, monitor):
+    entry, fetch = monitor
+    coordinator = await start(hass, entry)
+    fetch.return_value = ShowScheduleInfo(
+        "Running", None, None, episode_list_error="offline"
+    )
+    await coordinator.async_refresh()
+    result = await query(hass, "next")
+    state = coordinator.data[216].state
+    assert state.unconfirmed_episode_ids == (12345,)
+    assert result["results"] == []
+    assert aggregate(hass, entry, "next_airing") == "unknown"
+
+
+async def test_equivalent_absolute_timestamps(hass, freezer, monitor, episode):
+    entry, fetch = monitor
+    airings = async_capture_events(hass, EVENT_EPISODE_AIRING)
+    corrections = async_capture_events(hass, EVENT_SCHEDULE_CHANGED)
+    coordinator = await start(hass, entry)
+    await tick(hass, freezer, 1)
+    assert len(airings) == 1
+    alternative = replace(episode, air_stamp="2026-10-12T20:00:00Z")
+    fetch.return_value = ShowScheduleInfo(
+        "Running", alternative, None, episode_list=(alternative,)
+    )
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert len(airings) == 1
+    assert corrections == []
+
+
+async def test_bad_embedded_episode(hass, monitor):
+    entry, fetch = monitor
+    coordinator = await start(hass, entry)
+    invalid = {
+        "id": 12345,
+        "name": "Episode",
+        "airdate": "2026-02-31",
+        "airtime": "20:00",
+    }
+    fake = FakeSession(
+        FakeResponse(
+            payload={
+                "id": 216,
+                "name": "Severance",
+                "status": "Running",
+                "_embedded": {"nextepisode": invalid},
+            }
+        ),
+        FakeResponse(payload=[invalid]),
+    )
+    api = RateLimitedTVMazeClient(fake)
+    with patch.object(api, "_async_wait_for_request_slot", new_callable=AsyncMock):
+        fetch.side_effect = api.async_get_show_schedule
+        await coordinator.async_refresh()
+    entity_id = show_entity_id(er.async_get(hass), 216)
+    state = coordinator.data[216].state
+    assert hass.states.get(entity_id).state == "2026-10-12"
+    assert state.last_attempt_successful is False
+
+
+async def test_awaiting_on_failed_refresh(hass, monitor):
+    entry, fetch = monitor
+    fetch.return_value = ShowScheduleInfo("Running", None, None, episode_list=())
+    coordinator = await start(hass, entry)
+    fetch.side_effect = TVMazeError("offline")
+    await coordinator.async_refresh()
+    result = await query(hass, "awaiting")
+    assert (
+        len(result["results"]) == 0
+        and coordinator.aggregate_values["shows_awaiting"] == 0
+    )
+
+
+async def test_simultaneous_tie(hass, monitor, episode, severance):
+    entry, fetch = monitor
+    other = replace(severance, tvmaze_id=217, canonical_name="Another Show")
+    hass.config_entries.async_update_entry(
+        entry, data={CONF_SHOWS: [severance.as_dict(), other.as_dict()]}
+    )
+
+    def response(show_id):
+        row = replace(episode, episode_id=1000 - show_id)
+        return ShowScheduleInfo("Running", row, None, episode_list=(row,))
+
+    fetch.side_effect = response
+    coordinator = await start(hass, entry)
+    result = await query(hass, "next")
+    assert result["results"][0]["show_id"] == 216
+    assert coordinator.aggregate_values["next_show"] == "Severance"
+
+
+async def test_previous_pointer_advances_date_only_release_without_false_alert(
+    hass, monitor, episode
+):
+    entry, fetch = monitor
+    current = replace(episode, air_time="", air_stamp="2026-10-12T00:00:00+00:00")
+    future = replace(
+        current,
+        episode_id=999,
+        number=5,
+        air_date="2026-10-19",
+        air_stamp="2026-10-19T00:00:00+00:00",
+    )
+    changes = async_capture_events(hass, EVENT_SCHEDULE_CHANGED)
+    fetch.side_effect = [
+        ShowScheduleInfo("Running", current, None, episode_list=(current, future)),
+        ShowScheduleInfo("Running", future, current, episode_list=(current, future)),
+        ShowScheduleInfo("Running", None, current, episode_list=(current,)),
+    ]
+    coordinator = await start(hass, entry)
+    await coordinator.async_refresh()
+    assert changes == []
+    await coordinator.async_refresh()
+    assert [event.data["change_type"] for event in changes] == ["schedule_cleared"]
+
+
+async def test_legacy_offset_keys_survive_reload(hass, freezer, monitor, episode):
+    entry, fetch = monitor
+    original = replace(episode, air_stamp="2026-10-12T21:00:00+01:00")
+    fetch.return_value = ShowScheduleInfo(
+        "Running", original, None, episode_list=(original,)
+    )
+    airings = async_capture_events(hass, EVENT_EPISODE_AIRING)
+    coordinator = await start(hass, entry)
+    await tick(hass, freezer, 1)
+    assert len(airings) == 1
+    old_key = f"{episode.episode_id}:{original.air_stamp}"
+    coordinator._states[216] = replace(
+        coordinator._states[216],
+        episode_airing_fired_key=old_key,
+        delivered_events=(f"{EVENT_EPISODE_AIRING}:{old_key}",),
+    )
+    fetch.return_value = ShowScheduleInfo(
+        "Running", None, episode, episode_list=(episode,)
+    )
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert len(airings) == 1

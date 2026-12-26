@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+from custom_components.tv_show_monitor.api import TVMazeClient
+from custom_components.tv_show_monitor.pacing import MIN_REQUEST_INTERVAL, request_pacer
 from custom_components.tv_show_monitor.rate_limited_api import (
-    MIN_REQUEST_INTERVAL,
     RateLimitedTVMazeClient,
 )
+
+from .test_api import FakeResponse, FakeSession
 
 
 class FakeClock:
@@ -31,11 +34,11 @@ async def test_request_slots_are_spaced_at_safe_interval() -> None:
 
     with (
         patch(
-            "custom_components.tv_show_monitor.rate_limited_api.time.monotonic",
+            "custom_components.tv_show_monitor.pacing.time.monotonic",
             new=clock.monotonic,
         ),
         patch(
-            "custom_components.tv_show_monitor.rate_limited_api.asyncio.sleep",
+            "custom_components.tv_show_monitor.pacing.asyncio.sleep",
             new=clock.sleep,
         ),
     ):
@@ -52,11 +55,11 @@ async def test_elapsed_time_does_not_add_unnecessary_delay() -> None:
 
     with (
         patch(
-            "custom_components.tv_show_monitor.rate_limited_api.time.monotonic",
+            "custom_components.tv_show_monitor.pacing.time.monotonic",
             new=clock.monotonic,
         ),
         patch(
-            "custom_components.tv_show_monitor.rate_limited_api.asyncio.sleep",
+            "custom_components.tv_show_monitor.pacing.asyncio.sleep",
             new=clock.sleep,
         ),
     ):
@@ -65,3 +68,35 @@ async def test_elapsed_time_does_not_add_unnecessary_delay() -> None:
         await client._async_wait_for_request_slot()
 
     assert clock.delays == []
+
+
+async def test_attempts_share_the_budget_including_search_and_cooldown(hass):
+    clock = FakeClock()
+    starts = []
+
+    class Trace(FakeSession):
+        async def get(self, *args, **kwargs):
+            starts.append(clock.now)
+            return await super().get(*args, **kwargs)
+
+    session = Trace(
+        FakeResponse(status=503),
+        FakeResponse(payload={"id": 216, "name": "Severance"}),
+        FakeResponse(payload=[]),
+        FakeResponse(status=429, headers={"Retry-After": "4"}),
+        FakeResponse(payload=[]),
+    )
+    refresh = RateLimitedTVMazeClient(session, request_pacer(hass))
+    search = TVMazeClient(session, request_pacer(hass))
+    with (
+        patch(
+            "custom_components.tv_show_monitor.pacing.time.monotonic", clock.monotonic
+        ),
+        patch("custom_components.tv_show_monitor.pacing.asyncio.sleep", clock.sleep),
+    ):
+        await refresh.async_get_show_schedule(216)
+        await search.async_search_shows("another")
+        assert starts == [100, 101, 101.5, 102, 106]
+        request_pacer(hass).defer(3)
+        await refresh._async_wait_for_request_slot()
+        assert clock.now == 109

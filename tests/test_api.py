@@ -302,3 +302,31 @@ async def test_unexpected_response_structure(payload):
         await TVMazeClient(
             FakeSession(FakeResponse(payload=payload))
         ).async_get_next_episode(216)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"id": 0},
+        {"id": -1},
+        {"id": True},
+        {"airdate": "2026-02-29"},
+        {"airtime": "26:99"},
+        {"airstamp": "invalid"},
+        {"airstamp": "2026-10-01T10:00:00"},
+    ],
+)
+async def test_embedded_and_listed_episodes_reject_invalid_data(bad):
+    row = {"id": 1, "name": "Pilot", "airdate": "2024-02-29", **bad}
+    client = TVMazeClient(
+        FakeSession(
+            FakeResponse(
+                payload={"id": 1, "name": "Test", "_embedded": {"nextepisode": row}}
+            ),
+            FakeResponse(payload=[row]),
+        )
+    )
+    with pytest.raises(TVMazeResponseError):
+        await client.async_get_show_schedule(1)
+    with pytest.raises(TVMazeResponseError):
+        await client._async_get_episode_list(1)

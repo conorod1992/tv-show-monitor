@@ -50,6 +50,7 @@ from .const import (
 from .repairs import async_create_missing_show_issue, async_delete_missing_show_issue
 from .schedule import (
     actionable_episodes,
+    confirmed_date_only_progression,
     episode_list_error,
     episode_stamp,
     has_aired,
@@ -148,7 +149,9 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 raw = raw_states.get(str(show.tvmaze_id))
                 if isinstance(raw, dict):
                     try:
-                        state = LastKnownState.from_dict(raw)
+                        state = _normalize_delivery_markers(
+                            LastKnownState.from_dict(raw)
+                        )
                     except KeyError, TypeError, ValueError:
                         _LOGGER.warning(
                             "Ignoring invalid persisted state for TVmaze show ID %s",
@@ -307,7 +310,14 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 async_delete_missing_show_issue(
                     self.hass, self._entry_id, show.tvmaze_id
                 )
-                if previous.has_successful_value:
+                list_error = episode_list_error(schedule)
+                verified = schedule.episode_list is not None and list_error is None
+                if previous.has_successful_value and not (
+                    verified
+                    and confirmed_date_only_progression(
+                        previous.episode, schedule, refreshed_at, self.zone
+                    )
+                ):
                     change_type = _schedule_change_type(
                         previous.episode, schedule.next_episode, refreshed_at, self.zone
                     )
@@ -329,8 +339,6 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                     schedule.next_episode, self.hass.config.time_zone
                 )
                 airing_key = _episode_airing_key(schedule.next_episode)
-                list_error = episode_list_error(schedule)
-                verified = schedule.episode_list is not None and list_error is None
                 episodes, truncated, unconfirmed = reconcile_episode_cache(
                     latest, schedule, refreshed_at, self.zone, verified=verified
                 )
@@ -775,7 +783,7 @@ def _schedule_change_type(
         if _is_routine_episode_progression(old, new, now, zone):
             return None
         return "next_episode_changed"
-    if old.air_date != new.air_date or old.air_stamp != new.air_stamp:
+    if old.air_date != new.air_date or episode_stamp(old) != episode_stamp(new):
         return "rescheduled"
     return None
 
@@ -792,9 +800,10 @@ def _is_routine_episode_progression(
             return False
         return (new.season, new.number) > (old.season, old.number)
 
-    old_sort = old.air_stamp or old.air_date
-    new_sort = new.air_stamp or new.air_date
-    return new_sort > old_sort
+    old_stamp, new_stamp = episode_stamp(old), episode_stamp(new)
+    if old_stamp is not None and new_stamp is not None:
+        return new_stamp > old_stamp
+    return new.air_date > old.air_date
 
 
 def _episode_today_key(episode: EpisodeInfo | None, local_time_zone: str) -> str | None:
@@ -809,9 +818,30 @@ def _episode_local_air_date(episode: EpisodeInfo, local_time_zone: str) -> str:
 
 
 def _episode_airing_key(episode: EpisodeInfo | None) -> str | None:
-    if episode is None or episode_stamp(episode) is None:
+    if episode is None or (stamp := episode_stamp(episode)) is None:
         return None
-    return f"{episode.episode_id}:{episode.air_stamp}"
+    return f"{episode.episode_id}:{stamp.isoformat()}"
+
+
+def _normalize_delivery_markers(state: LastKnownState) -> LastKnownState:
+    """Recognize pre-upgrade Z and offset markers during catch-up and retries."""
+
+    def normalize(key: str) -> str:
+        episode_id, _, raw = key.partition(":")
+        stamp = parse_stamp(raw)
+        return f"{episode_id}:{stamp.isoformat()}" if stamp is not None else key
+
+    prefix = f"{EVENT_EPISODE_AIRING}:"
+    delivered = tuple(
+        prefix + normalize(key.removeprefix(prefix)) if key.startswith(prefix) else key
+        for key in state.delivered_events
+    )
+    legacy = state.episode_airing_fired_key
+    return replace(
+        state,
+        delivered_events=delivered,
+        episode_airing_fired_key=normalize(legacy) if legacy else None,
+    )
 
 
 def _with_delivered_event(state: LastKnownState, key: str) -> LastKnownState:

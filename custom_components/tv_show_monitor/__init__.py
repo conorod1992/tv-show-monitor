@@ -26,6 +26,7 @@ from .const import (
 )
 from .coordinator import TVShowMonitorCoordinator
 from .frontend import async_register_frontend, async_unregister_frontend
+from .pacing import request_pacer
 from .query import SERVICE_QUERY, async_register_query_action
 from .rate_limited_api import RateLimitedTVMazeClient
 from .repairs import async_delete_missing_show_issue
@@ -58,7 +59,7 @@ async def async_setup_entry(
     await _async_remove_obsolete_registry_entries(hass, entry, shows)
     coordinator = TVShowMonitorCoordinator(
         hass,
-        RateLimitedTVMazeClient(async_get_clientsession(hass)),
+        RateLimitedTVMazeClient(async_get_clientsession(hass), request_pacer(hass)),
         shows,
         int(entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_HOURS)),
         entry,

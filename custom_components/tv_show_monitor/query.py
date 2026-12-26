@@ -21,6 +21,7 @@ from .compat import vol
 from .const import DOMAIN, RECENT_DAYS, ShowUpdateResult
 from .coordinator import TVShowMonitorCoordinator
 from .schedule import (
+    actionable_episodes,
     awaiting_schedule,
     cached_episodes,
     episode_order,
@@ -164,7 +165,11 @@ def _query(
             "verified_at": state.episodes_verified_at,
         }
         if period in {"awaiting", "ended"}:
-            if period == "awaiting" and awaiting_schedule(state, now, zone):
+            if (
+                period == "awaiting"
+                and freshness == "fresh"
+                and awaiting_schedule(state, now, zone)
+            ):
                 ranked.append(((today, now, show.tvmaze_id, 0), info))
             if period == "ended" and state.show_status == "Ended" and state.ended_date:
                 try:
@@ -180,7 +185,14 @@ def _query(
                     )
             continue
 
-        for episode in cached_episodes(state):
+        episodes = (
+            actionable_episodes(state)
+            if period in {"next", "upcoming"}
+            else cached_episodes(state)
+        )
+        for episode in episodes:
+            if episode.episode_id in state.unconfirmed_episode_ids:
+                continue
             day = local_date(episode, zone)
             if day is None or (period != "next" and not start <= day < end):
                 continue
@@ -193,10 +205,10 @@ def _query(
             local = stamp.astimezone(zone) if stamp is not None else None
             if period == "tonight" and (local is None or local.hour < 18):
                 continue
-            rank = episode_order(episode, zone)
+            day_key, stamp_key, episode_id = episode_order(episode, zone)
             ranked.append(
                 (
-                    (*rank, show.tvmaze_id),
+                    (day_key, stamp_key, show.tvmaze_id, episode_id),
                     {
                         **info,
                         "episode_id": episode.episode_id,

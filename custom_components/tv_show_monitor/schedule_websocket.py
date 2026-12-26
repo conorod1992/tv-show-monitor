@@ -26,6 +26,7 @@ from .const import DOMAIN, RECENT_DAYS, ShowUpdateResult
 from .coordinator import TVShowMonitorCoordinator
 from .query import show_entity_id
 from .schedule import (
+    actionable_episodes,
     cached_episodes,
     episode_order,
     episode_stamp,
@@ -162,6 +163,7 @@ def _show_payload(
     oldest = now.astimezone(zone).date() - timedelta(days=RECENT_DAYS - 1)
     episodes = []
     if freshness != "unavailable":
+        eligible = {ep.episode_id for ep in actionable_episodes(state)}
         for episode in sorted(
             cached_episodes(state), key=lambda item: episode_order(item, zone)
         ):
@@ -172,6 +174,9 @@ def _show_payload(
             episodes.append(
                 {
                     "id": episode.episode_id,
+                    "confirmed": episode.episode_id
+                    not in state.unconfirmed_episode_ids,
+                    "eligible": episode.episode_id in eligible,
                     "name": episode.name,
                     "season": episode.season,
                     "number": episode.number,
