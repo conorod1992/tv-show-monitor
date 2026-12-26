@@ -26,6 +26,7 @@ from .const import (
     MAX_SHOWS,
     ConfiguredShow,
 )
+from .management import async_reload_options
 from .pacing import request_pacer
 from .schedule_websocket import async_register_schedule_commands
 
@@ -336,18 +337,7 @@ async def _async_replace_shows(
     options = dict(entry.options)
     options[CONF_SHOWS] = [show.as_dict() for show in shows]
     options[CONF_POLL_INTERVAL] = _entry_poll_interval(entry)
-    hass.config_entries.async_update_entry(entry, options=options)
-    reload_key = f"{DOMAIN}_management_reload_{entry.entry_id}"
-    hass.data[reload_key] = True
-    try:
-        return await hass.config_entries.async_reload(entry.entry_id)
-    except Exception:  # Home Assistant owns reload failures; keep the saved options.
-        _LOGGER.exception(
-            "Unable to reload TV Show Monitor after updating followed shows"
-        )
-        return False
-    finally:
-        hass.data.pop(reload_key, None)
+    return await async_reload_options(hass, entry, options)
 
 
 def _config_payload(entry: ConfigEntry) -> dict[str, Any]:

@@ -9,7 +9,7 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlowWithReload,
+    OptionsFlow,
 )
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -156,7 +156,7 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
 
-class TVShowMonitorOptionsFlow(OptionsFlowWithReload):
+class TVShowMonitorOptionsFlow(OptionsFlow):
     """Manage followed shows and polling without replacing a multiline list."""
 
     def __init__(self) -> None:

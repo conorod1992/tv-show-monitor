@@ -26,6 +26,7 @@ from custom_components.tv_show_monitor.const import (
 )
 from custom_components.tv_show_monitor.query import SERVICE_QUERY, show_entity_id
 from custom_components.tv_show_monitor.rate_limited_api import RateLimitedTVMazeClient
+from custom_components.tv_show_monitor.schedule_websocket import WS_SCHEDULE
 from custom_components.tv_show_monitor.websocket_api import _async_replace_shows
 from tests.test_api import FakeResponse, FakeSession
 
@@ -293,3 +294,74 @@ async def test_stale_boundary_fires_when_periodic_polling_disabled(
     await tick(hass, freezer, 25.1)
     assert aggregate(hass, entry, "shows_stale") == "1"
     assert fetch.await_count == 1
+
+
+async def test_renamed_sensor(hass, monitor, hass_ws_client):
+    entry, _ = monitor
+    await start(hass, entry)
+    ws = await hass_ws_client(hass)
+    await ws.send_json_auto_id({"type": WS_SCHEDULE})
+    assert (await ws.receive_json())["success"]
+    initial = (await ws.receive_json())["event"]["shows"][0]
+    registry = er.async_get(hass)
+    renamed = "sensor.custom_episode_name"
+    registry.async_update_entity(initial["entity_id"], new_entity_id=renamed)
+    await hass.async_block_till_done()
+    assert hass.states.get(renamed) is not None
+    await ws.send_json_auto_id({"type": "ping"})
+    messages = []
+    while True:
+        reply = await ws.receive_json()
+        if reply["type"] == "pong":
+            break
+        messages.append(reply["event"]["shows"][0]["entity_id"])
+    assert messages == [renamed]
+
+
+async def test_native_options_reuse_schedules_and_keep_panel(hass, monitor, severance):
+    entry, fetch = monitor
+    with patch("custom_components.tv_show_monitor.async_unregister_frontend") as remove:
+        await start(hass, entry)
+        extra = replace(severance, tvmaze_id=2, canonical_name="Show B")
+        assert await _async_replace_shows(hass, entry, (severance, extra))
+        assert fetch.await_count == 2
+        fetch.reset_mock()
+        for step, values in (
+            ("remove_show", {"show_id": "2"}),
+            ("reminders", {CONF_REMINDER_LEADS: ["15"]}),
+        ):
+            previous = entry.runtime_data.coordinator
+            menu = await hass.config_entries.options.async_init(entry.entry_id)
+            form = await hass.config_entries.options.async_configure(
+                menu["flow_id"], {"next_step_id": step}
+            )
+            result = await hass.config_entries.options.async_configure(
+                form["flow_id"], values
+            )
+            assert result["type"] == "create_entry"
+            await hass.async_block_till_done(wait_background_tasks=True)
+            assert not previous.active
+            current = entry.runtime_data.coordinator
+            assert current.active and current.shows == (severance,)
+            fetch.assert_not_awaited()
+            remove.assert_not_called()
+        assert current._reminder_leads == (15,)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        remove.assert_called_once_with(hass)
+
+
+async def test_failed_managed_setup_removes_panel(hass, monitor, severance):
+    entry, _ = monitor
+    await start(hass, entry)
+    with (
+        patch(
+            "custom_components.tv_show_monitor.async_register_frontend",
+            side_effect=RuntimeError("test setup failure"),
+        ),
+        patch(
+            "custom_components.tv_show_monitor.management.async_unregister_frontend"
+        ) as remove,
+    ):
+        assert not await _async_replace_shows(hass, entry, (severance,))
+        remove.assert_called_once_with(hass)
+    assert await hass.config_entries.async_reload(entry.entry_id)

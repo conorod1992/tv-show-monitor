@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import llm
@@ -26,6 +26,7 @@ from .const import (
 )
 from .coordinator import TVShowMonitorCoordinator
 from .frontend import async_register_frontend, async_unregister_frontend
+from .management import async_reload_options, management_reload_key
 from .pacing import request_pacer
 from .query import SERVICE_QUERY, async_register_query_action
 from .rate_limited_api import RateLimitedTVMazeClient
@@ -52,7 +53,15 @@ async def async_setup_entry(
     """Set up TV Show Monitor from a config entry."""
     async_register_websocket_api(hass)
     await async_register_frontend(hass)
-    entry.async_on_unload(lambda: async_unregister_frontend(hass))
+    reload_key = management_reload_key(entry)
+    initial_options = entry.options
+
+    @callback
+    def remove_frontend() -> None:
+        if hass.data.get(reload_key) is not True:
+            async_unregister_frontend(hass)
+
+    entry.async_on_unload(remove_frontend)
 
     raw_shows = entry.options.get(CONF_SHOWS, entry.data[CONF_SHOWS])
     shows = tuple(ConfiguredShow.from_dict(item) for item in raw_shows)
@@ -63,9 +72,7 @@ async def async_setup_entry(
         shows,
         int(entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_HOURS)),
         entry,
-        skip_initial_unchanged=bool(
-            hass.data.pop(f"{DOMAIN}_management_reload_{entry.entry_id}", False)
-        ),
+        skip_initial_unchanged=hass.data.get(reload_key) is True,
     )
     entry.async_on_unload(coordinator.async_shutdown)
     entry.runtime_data = TVShowMonitorRuntimeData(coordinator)
@@ -81,6 +88,32 @@ async def async_setup_entry(
     def publish_schedule() -> None:
         async_schedule_changed(hass)
 
+    @callback
+    def entity_updated(event: Event[er.EventEntityRegistryUpdatedData]) -> None:
+        """A renamed sensor changes both its action target and its read policy."""
+        data = event.data
+        if data["action"] != "update" or "old_entity_id" not in data:
+            return
+        entity = er.async_get(hass).async_get(data["entity_id"])
+        if (
+            entity
+            and entity.platform == DOMAIN
+            and entity.config_entry_id == entry.entry_id
+        ):
+            publish_schedule()
+
+    async def options_updated(hass: HomeAssistant, updated: ConfigEntry) -> None:
+        if (
+            coordinator.active
+            and updated.options != initial_options
+            and not hass.data.get(reload_key)
+        ):
+            await async_reload_options(hass, updated)
+
+    entry.async_on_unload(entry.add_update_listener(options_updated))
+    entry.async_on_unload(
+        hass.bus.async_listen(er.EVENT_ENTITY_REGISTRY_UPDATED, entity_updated)
+    )
     entry.async_on_unload(coordinator.async_add_listener(publish_schedule))
     entry.async_on_unload(entry.async_on_state_change(publish_schedule))
     return True
