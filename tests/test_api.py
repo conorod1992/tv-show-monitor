@@ -103,7 +103,10 @@ async def test_title_search_candidates_include_disambiguation_metadata():
     assert results[0].network == "NBC"
     assert results[0].country == "United States"
     assert results[0].status == "Ended"
-    assert results[0].label == "The Office — 2005 · United States · NBC · Ended"
+    assert (
+        results[0].label
+        == "The Office (2005, NBC, United States) · TVmaze #526 · Ended"
+    )
 
 
 async def test_no_title_search_results():
@@ -302,3 +305,37 @@ async def test_unexpected_response_structure(payload):
         await TVMazeClient(
             FakeSession(FakeResponse(payload=payload))
         ).async_get_next_episode(216)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"id": 0},
+        {"id": -1},
+        {"id": True},
+        {"airdate": "2026-02-29"},
+        {"airdate": "0001-01-01"},
+        {"airdate": "9999-12-31"},
+        {"airstamp": "0001-01-01T00:00:00Z"},
+        {"airstamp": "9999-12-31T23:59:59Z"},
+        {"airstamp": "9999-12-31T23:59:59-05:00"},
+        {"season": True},
+        {"airtime": "26:99"},
+        {"airstamp": "invalid"},
+        {"airstamp": "2026-10-01T10:00:00"},
+    ],
+)
+async def test_embedded_and_listed_episodes_reject_invalid_data(bad):
+    row = {"id": 1, "name": "Pilot", "airdate": "2024-02-29", **bad}
+    client = TVMazeClient(
+        FakeSession(
+            FakeResponse(
+                payload={"id": 1, "name": "Test", "_embedded": {"nextepisode": row}}
+            ),
+            FakeResponse(payload=[row]),
+        )
+    )
+    with pytest.raises(TVMazeResponseError):
+        await client.async_get_show_schedule(1)
+    with pytest.raises(TVMazeResponseError):
+        await client._async_get_episode_list(1)

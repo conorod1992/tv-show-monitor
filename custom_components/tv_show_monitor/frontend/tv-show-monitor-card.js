@@ -1,5 +1,5 @@
 import {
-  compareEpisodes, dateKey, dayDifference, episodeLabel, escapeHtml,
+  compareEpisodes, displayNames, eligible, language, retrySchedule, showLabel, textDirection, translate, dateKey, dayDifference, episodeLabel, escapeHtml,
   formatEpisodeTime, freshnessLabel, isAired, observeSchedule,
   openEntityInfo, safeHttps,
 } from "./schedule-client.js";
@@ -19,15 +19,20 @@ function boundedNumber(value, fallback, min, max) {
   return Number.isInteger(parsed) && parsed >= min && parsed <= max ? parsed : fallback;
 }
 
-function normalize(config) {
+function normalize(config, hass) {
+  const ids = config.show_ids;
+  if (Object.hasOwn(config, "show_ids") && (
+    !Array.isArray(ids) || ids.length > 50 || ids.some((id) =>
+      !(typeof id === "number" || (typeof id === "string" && /^[1-9]\d*$/.test(id))) ||
+      !Number.isSafeInteger(Number(id)) || Number(id) <= 0
+    )
+  )) throw new Error(translate(hass, "badFilter"));
   return {
     type: `custom:${CARD_TYPE}`,
     title: typeof config.title === "string" ? config.title.slice(0, 100) : DEFAULTS.title,
     days: boundedNumber(config.days, DEFAULTS.days, 1, MAX_DAYS),
     max_episodes: boundedNumber(config.max_episodes, DEFAULTS.max_episodes, 1, MAX_EPISODES),
-    show_ids: Array.isArray(config.show_ids) ? [...new Set(config.show_ids.map(Number).filter(
-      (id) => Number.isSafeInteger(id) && id > 0,
-    ))].slice(0, 50) : [],
+    show_ids: [...new Set((ids || []).map(Number))],
     one_episode_per_show: config.one_episode_per_show === true,
     artwork: config.artwork !== false,
     recent: config.recent === true,
@@ -47,7 +52,7 @@ const styles = `
     text-align: start; padding: 8px 2px; background: none; border: 0; font: inherit;
     cursor: pointer; min-height: 44px; }
   .episode:hover { background: var(--secondary-background-color); border-radius: 6px; }
-  .episode:focus-visible, a:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 1px; border-radius: 5px; }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 1px; border-radius: 5px; }
   .episode img { width: 32px; height: 45px; object-fit: cover; border-radius: 4px; flex: none; }
   .copy { display: grid; min-width: 0; gap: 3px; overflow-wrap: anywhere; flex: 1; }
   .show { font-weight: 650; }
@@ -56,8 +61,9 @@ const styles = `
   .status { border-inline-start: 2px solid var(--primary-color); padding-inline-start: 8px; }
   .compact .episode { padding-block: 4px; }
   .compact img { width: 24px; height: 34px; }
+  #retry { font: inherit; background: var(--secondary-background-color); color: inherit; padding: 10px 14px; cursor: pointer; border: 1px solid currentColor; border-radius: 6px; }
   footer { margin-top: 8px; }
-  footer a { color: var(--link-text-color, var(--primary-color)); display: inline-flex; min-height: 32px; align-items: center; }
+  footer a { color: var(--primary-text-color); text-decoration: underline; display: inline-flex; min-height: 32px; align-items: center; }
   @container (max-width: 245px) { .episode { gap: 5px; } .episode img { width: 24px; height: 34px; } }
 `;
 
@@ -75,13 +81,22 @@ class TVShowMonitorCard extends HTMLElement {
   getCardSize() { return Math.min(7, 2 + this._config.max_episodes); }
 
   setConfig(config) {
-    this._config = normalize(config);
+    try {
+      this._config = normalize(config, this._hass);
+      this._invalidFilter = false;
+    } catch (error) {
+      this._invalidFilter = true;
+      this._render();
+      throw error;
+    }
     this._render();
   }
 
   set hass(value) {
-    const formatChanged = this._hass?.locale?.language !== value?.locale?.language;
+    const formatChanged = language(this._hass) !== language(value) ||
+      this._hass?.locale?.time_format !== value?.locale?.time_format;
     this._hass = value;
+    this.dir = textDirection(value);
     if (formatChanged) this._render();
     this._connect();
   }
@@ -95,18 +110,24 @@ class TVShowMonitorCard extends HTMLElement {
     this._stop?.();
     this._stop = null;
     this._connection = null;
+    this._snapshot = null;
+    this._retryable = false;
   }
 
   _connect() {
     const connection = this._hass?.connection;
-    if (!this.isConnected || !connection?.subscribeMessage || this._connection === connection) return;
+    if (!this.isConnected || this._connection === connection) return;
     this._stop?.();
     this._connection = connection;
     this._snapshot = null;
-    this._unavailable = false;
+    this._unavailable = !connection?.subscribeMessage;
+    this._retryable = false;
+    this._render();
+    if (this._unavailable) return;
     this._stop = observeSchedule(connection, (snapshot) => {
+      this._retryable = snapshot.retryable === true;
       this._unavailable = snapshot.available === false;
-      if (snapshot.available) this._snapshot = snapshot;
+      this._snapshot = snapshot.available ? snapshot : null;
       this._render();
     });
   }
@@ -115,22 +136,30 @@ class TVShowMonitorCard extends HTMLElement {
     const container = this.shadowRoot.querySelector("ha-card");
     const active = this.shadowRoot.activeElement?.dataset.focusKey;
     const config = this._config;
+    const t = (key) => translate(this._hass, key);
+    if (this._invalidFilter) {
+      container.innerHTML = `<p role="alert">${t("badFilter")}</p>`;
+      return;
+    }
     const title = config.title ? `<h2>${escapeHtml(config.title)}</h2>` : "";
     if (!this._snapshot) {
-      container.innerHTML = `${title}<p role="status">${this._unavailable ? "TV Show Monitor is unavailable." : "Loading episode schedules…"}</p>`;
+      const key = this._retryable ? "reconnecting" : this._unavailable ? "offline" : "loading";
+      container.innerHTML = `${title}<p role="status">${t(key)}</p>
+        ${this._retryable ? `<button type="button" id="retry">${t("retry")}</button>` : ""}`;
+      container.querySelector("#retry")?.addEventListener("click", () => retrySchedule(this._connection));
       return;
     }
 
     const zone = this._snapshot.time_zone;
-    const locale = this._hass?.locale?.language || navigator.language;
+    const names = displayNames(this._snapshot.shows);
     const now = new Date();
     const today = dateKey(now, zone);
     const shows = this._snapshot.shows.filter((show) => !config.show_ids.length || config.show_ids.includes(show.id));
     const entries = shows.flatMap((show) => show.episodes.map((episode) => ({ show, episode })));
-    const sort = (left, right) => compareEpisodes(left.episode, right.episode) || left.show.id - right.show.id;
+    const sort = compareEpisodes;
     const scheduled = entries.filter(({ episode }) => {
       const days = dayDifference(today, episode.date);
-      return days >= 0 && days < config.days && !isAired(episode, today, now);
+      return eligible(episode) && days >= 0 && days < config.days && !isAired(episode, today, now);
     }).sort(sort);
     const upcoming = [];
     const seenShows = new Set();
@@ -141,35 +170,31 @@ class TVShowMonitorCard extends HTMLElement {
       if (upcoming.length === config.max_episodes) break;
     }
     const recent = config.recent ? entries.filter(({ episode }) => (
-      dayDifference(episode.date, today) < 7 && isAired(episode, today, now)
+      episode.confirmed !== false && dayDifference(episode.date, today) < 7 && isAired(episode, today, now)
     )).sort((a, b) => sort(b, a)).slice(0, config.max_episodes - upcoming.length) : [];
     const status = this._unavailable || shows.some((show) => show.freshness !== "fresh" || show.truncated);
-    const timeFormatter = new Intl.DateTimeFormat(locale, {
-      timeZone: zone, weekday: "short", day: "numeric", month: "short",
-      hour: "numeric", minute: "2-digit",
-    });
     const list = (items) => `<ul>${items.map(({ show, episode }) => {
       const art = config.artwork && safeHttps(show.image);
-      const freshness = freshnessLabel(show.freshness);
+      const freshness = freshnessLabel(show.freshness, this._hass);
       return `<li><button type="button" class="episode" data-entity="${escapeHtml(show.entity_id)}"
         data-focus-key="${show.id}:${episode.id}">
         ${art ? `<img alt="" src="${escapeHtml(art)}" loading="lazy">` : ""}
         <span class="copy">
-          <span class="show">${escapeHtml(show.name)}</span>
-          <span>${escapeHtml(episodeLabel(episode))}</span>
-          <span class="sub">${escapeHtml(formatEpisodeTime(episode, locale, zone, timeFormatter))}</span>
+          <span class="show">${escapeHtml(names.get(show.id))}</span>
+          <span>${escapeHtml(episodeLabel(episode, this._hass))}</span>
+          <span class="sub">${escapeHtml(formatEpisodeTime(episode, this._hass, zone, today))}</span>
           ${freshness ? `<span class="sub">${escapeHtml(freshness)}</span>` : ""}
         </span>
       </button></li>`;
     }).join("")}</ul>`;
-    const empty = !shows.length ? (config.show_ids.length ? "No selected shows are available." : "No shows are being followed.")
-      : shows.every((show) => show.freshness === "unavailable") ? "Episode schedules are unavailable."
-      : "No upcoming episodes in this date range.";
+    const empty = !shows.length ? (config.show_ids.length ? t("noSelection") : t("noneFollowed"))
+      : shows.every((show) => show.freshness === "unavailable") ? t("noneAvailable")
+      : t("noneUpcoming");
     container.innerHTML = `<div class="${config.compact ? "compact" : ""}">
-      ${title}${status ? '<p class="status">Some schedules are unavailable, incomplete or cached.</p>' : ""}
+      ${title}${status ? `<p class="status">${t("uncertain")}</p>` : ""}
       ${upcoming.length ? list(upcoming) : `<p>${empty}</p>`}
-      ${recent.length ? `<h3>Recently aired</h3>${list(recent)}` : ""}
-      ${config.show_viewer_link ? '<footer><a href="/tv-show-monitor">Open TV Show Monitor</a></footer>' : ""}
+      ${recent.length ? `<h3>${t("recentlyAired")}</h3>${list(recent)}` : ""}
+      ${config.show_viewer_link ? `<footer><a href="/tv-show-monitor">${t("openViewer")}</a></footer>` : ""}
     </div>`;
     const buttons = Array.from(container.querySelectorAll(".episode"));
     for (const button of buttons) {
@@ -194,36 +219,37 @@ class TVShowMonitorCardEditor extends HTMLElement {
       <style>
         :host { display: block; color: var(--primary-text-color); }
         form { display: grid; gap: 12px; padding: 12px 0; }
-        label { display: grid; gap: 5px; min-width: 0; }
+        label { display: grid; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
         input, select { box-sizing: border-box; color: var(--primary-text-color);
           background: var(--card-background-color); border: 1px solid var(--divider-color);
-          border-radius: 6px; padding: 8px; font: inherit; width: 100%; }
+          border-radius: 6px; padding: 8px; font: inherit; width: 100%; min-width: 0; max-width: 100%; }
         input:focus-visible, select:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
         .checkbox { display: flex; align-items: center; gap: 8px; min-height: 28px; }
         input[type=checkbox] { width: auto; accent-color: var(--primary-color); }
         small { color: var(--secondary-text-color); }
-        .number-error { color: var(--error-color, var(--primary-text-color)); }
+        .number-error { color: var(--primary-text-color); font-weight: 600; }
       </style>
       <form>
-        <label>Title <input name="title" type="text" maxlength="100"></label>
+        <label><span data-message="title"></span> <input name="title" type="text" maxlength="100"></label>
         <div>
-          <label>Date range (days) <input name="days" type="number" min="1" max="${MAX_DAYS}" step="1" required aria-describedby="days-error"></label>
+          <label><span data-message="days"></span> <input name="days" type="number" min="1" max="${MAX_DAYS}" step="1" required aria-describedby="days-error"></label>
           <small id="days-error" class="number-error" role="status"></small>
         </div>
         <div>
-          <label>Maximum episodes <input name="max_episodes" type="number" min="1" max="${MAX_EPISODES}" step="1" required aria-describedby="max_episodes-error"></label>
+          <label><span data-message="maximum"></span> <input name="max_episodes" type="number" min="1" max="${MAX_EPISODES}" step="1" required aria-describedby="max_episodes-error"></label>
           <small id="max_episodes-error" class="number-error" role="status"></small>
         </div>
-        <label>Shows <select name="show_ids" multiple size="4"></select>
-          <small>Select none to include all followed shows.</small></label>
-        <label class="checkbox"><input type="checkbox" name="one_episode_per_show" aria-describedby="one-episode-hint"> One episode per show</label>
-        <small id="one-episode-hint">Show only the next upcoming episode for each show.</small>
-        <label class="checkbox"><input type="checkbox" name="artwork"> Show artwork</label>
-        <label class="checkbox"><input type="checkbox" name="recent"> Include recently aired</label>
-        <label class="checkbox"><input type="checkbox" name="compact"> Compact presentation</label>
-        <label class="checkbox"><input type="checkbox" name="show_viewer_link"> Show Open TV Show Monitor link</label>
+        <label><span data-message="shows"></span> <select name="show_ids" multiple size="4"></select>
+          <small><span data-message="allHint"></span></small></label>
+        <label class="checkbox"><input type="checkbox" name="one_episode_per_show" aria-describedby="one-episode-hint"> <span data-message="one"></span></label>
+        <small id="one-episode-hint"><span data-message="oneHint"></span></small>
+        <label class="checkbox"><input type="checkbox" name="artwork"> <span data-message="art"></span></label>
+        <label class="checkbox"><input type="checkbox" name="recent"> <span data-message="recentToggle"></span></label>
+        <label class="checkbox"><input type="checkbox" name="compact"> <span data-message="compact"></span></label>
+        <label class="checkbox"><input type="checkbox" name="show_viewer_link"> <span data-message="viewerLink"></span></label>
       </form>`;
     this._form = this.shadowRoot.querySelector("form");
+    this._localize();
     this._config = {};
     this._settings = DEFAULTS;
     this._form.addEventListener("submit", (event) => event.preventDefault());
@@ -235,8 +261,8 @@ class TVShowMonitorCardEditor extends HTMLElement {
   }
 
   setConfig(config) {
+    this._settings = normalize(config, this._hass);
     this._config = config;
-    this._settings = normalize(config);
     for (const name of ["title", "days", "max_episodes"]) {
       const control = this._form.elements.namedItem(name);
       if (this.shadowRoot.activeElement !== control) {
@@ -250,8 +276,21 @@ class TVShowMonitorCardEditor extends HTMLElement {
     this._renderShows();
   }
 
+  _localize() {
+    this._form.dir = textDirection(this._hass);
+    for (const element of this._form.querySelectorAll("[data-message]")) {
+      element.textContent = translate(this._hass, element.dataset.message);
+    }
+    for (const input of this._form.querySelectorAll('[aria-invalid="true"]')) this._validateNumber(input);
+  }
+
   set hass(value) {
+    const changed = language(this._hass) !== language(value);
     this._hass = value;
+    if (changed) {
+      this._localize();
+      this._renderShows();
+    }
     this._connect();
   }
 
@@ -265,21 +304,23 @@ class TVShowMonitorCardEditor extends HTMLElement {
 
   _connect() {
     const connection = this._hass?.connection;
-    if (!this.isConnected || !connection?.subscribeMessage || this._connection === connection) return;
+    if (!this.isConnected || this._connection === connection) return;
     this._stop?.();
     this._connection = connection;
+    this._shows = [];
+    this._renderShows();
+    if (!connection?.subscribeMessage) return;
     this._stop = observeSchedule(connection, (value) => {
-      if (!value.available) return;
-      this._shows = value.shows;
+      this._shows = value.available ? value.shows : [];
       this._renderShows();
     });
   }
 
   _renderShows() {
     const control = this._form.elements.namedItem("show_ids");
-    const options = new Map((this._shows || []).map((show) => [show.id, show.name]));
+    const options = new Map((this._shows || []).map((show) => [show.id, showLabel(show)]));
     for (const id of this._settings.show_ids) {
-      if (!options.has(id)) options.set(id, `TVmaze ${id} (unavailable)`);
+      if (!options.has(id)) options.set(id, translate(this._hass, "missingOption", { id }));
     }
     const choices = [...options].sort((a, b) => a[1].localeCompare(b[1]));
     const key = JSON.stringify(choices);
@@ -308,7 +349,7 @@ class TVShowMonitorCardEditor extends HTMLElement {
   _validateNumber(control) {
     const valid = control.validity.valid;
     this.shadowRoot.querySelector(`#${control.name}-error`).textContent =
-      valid ? "" : `Enter a whole number from ${control.min} to ${control.max}.`;
+      valid ? "" : translate(this._hass, "whole", { min: control.min, max: control.max });
     if (valid) control.removeAttribute("aria-invalid");
     else control.setAttribute("aria-invalid", "true");
     return valid;

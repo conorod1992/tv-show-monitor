@@ -1,6 +1,7 @@
 {
   "name": "tv-show-monitor-frontend-tests",
   "private": true,
+  "type": "module",
   "scripts": {
     "test": "node tests/frontend_panel.test.cjs && node --test tests/frontend_browser.test.cjs"
   },

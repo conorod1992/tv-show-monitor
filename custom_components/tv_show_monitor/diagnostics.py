@@ -25,6 +25,7 @@ async def async_get_config_entry_diagnostics(
         "poll_interval_hours": entry.options.get(
             CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_HOURS
         ),
+        "storage": coordinator.persistence_diagnostics(),
         "shows": [
             {
                 "canonical_name": result.show.canonical_name,
@@ -41,7 +42,14 @@ async def async_get_config_entry_diagnostics(
                 "previous_episode_id": result.state.previous_episode.episode_id
                 if result.state.previous_episode
                 else None,
-                "has_persisted_successful_value": result.state.has_successful_value,
+                "has_successful_value": result.state.has_successful_value,
+                "has_persisted_successful_value": bool(
+                    (saved := coordinator.persisted_state(result.show.tvmaze_id))
+                    and saved.has_successful_value
+                ),
+                "persisted_successful_update": saved.last_successful_update
+                if saved
+                else None,
                 "consecutive_not_found": result.state.consecutive_not_found,
                 "missing_from_tvmaze": (
                     result.state.consecutive_not_found >= MISSING_SHOW_404_THRESHOLD

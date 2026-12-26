@@ -123,6 +123,8 @@ async def test_llm_discovery_permissions_execution_and_lifecycle(
         name = api.tools[0].name
 
         payload = await api.async_call_tool(llm.ToolInput(name, {"period": "tonight"}))
+        # Newer Core returns a ToolResult wrapping the same response.
+        payload = getattr(payload, "data", payload)
         assert payload["matched_shows"] == 1
         assert payload["coverage"]["fresh"] == 1
         assert [item["show_id"] for item in payload["results"]] == [216]

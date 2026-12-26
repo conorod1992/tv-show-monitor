@@ -19,13 +19,17 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import ShowSearchCandidate, TVMazeClient, TVMazeError
 from .compat import vol
 from .const import (
+    CONF_CALENDARS,
     CONF_POLL_INTERVAL,
     CONF_SHOWS,
     DEFAULT_POLL_INTERVAL_HOURS,
     DOMAIN,
     MAX_SHOWS,
     ConfiguredShow,
+    retained_calendars,
 )
+from .management import affected_references, async_reload_options
+from .pacing import request_pacer
 from .schedule_websocket import async_register_schedule_commands
 
 _LOGGER = logging.getLogger(__name__)
@@ -35,6 +39,15 @@ WS_SEARCH = f"{DOMAIN}/search"
 WS_ADD = f"{DOMAIN}/add"
 WS_CHANGE_MATCH = f"{DOMAIN}/change_match"
 WS_REMOVE = f"{DOMAIN}/remove"
+
+
+def _show_id(value: object) -> int:
+    """Reject booleans and fractional IDs instead of editing a different show."""
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or value < 1:
+        raise vol.Invalid("Expected a positive TVmaze ID")
+    return value
 
 
 @callback
@@ -66,7 +79,7 @@ def websocket_config(
             msg["id"], "not_configured", "TV Show Monitor is not configured"
         )
         return
-    connection.send_result(msg["id"], _config_payload(entry))
+    connection.send_result(msg["id"], _config_payload(hass, entry))
 
 
 @require_admin
@@ -95,7 +108,7 @@ async def websocket_search(
         connection.send_error(msg["id"], "invalid_query", "Enter a show title")
         return
 
-    client = TVMazeClient(async_get_clientsession(hass))
+    client = TVMazeClient(async_get_clientsession(hass), request_pacer(hass))
     try:
         candidates = await client.async_search_shows(query)
     except TVMazeError as err:
@@ -121,7 +134,7 @@ async def websocket_search(
     {
         vol.Required("type"): WS_ADD,
         vol.Required("query"): vol.All(str, vol.Length(min=1, max=100)),
-        vol.Required("tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Required("tvmaze_id"): _show_id,
     }
 )
 @async_response
@@ -157,7 +170,7 @@ async def websocket_add(
         connection.send_error(msg["id"], "invalid_query", "Enter a show title")
         return
 
-    client = TVMazeClient(async_get_clientsession(hass))
+    client = TVMazeClient(async_get_clientsession(hass), request_pacer(hass))
     try:
         candidates = await client.async_search_shows(query)
     except TVMazeError as err:
@@ -194,15 +207,18 @@ async def websocket_add(
         return
     shows = (*current, candidate.as_configured_show(query))
     reloaded = await _async_replace_shows(hass, entry, shows)
-    connection.send_result(msg["id"], {**_config_payload(entry), "reloaded": reloaded})
+    connection.send_result(
+        msg["id"], {**_config_payload(hass, entry), "reloaded": reloaded}
+    )
 
 
 @require_admin
 @websocket_command(
     {
         vol.Required("type"): WS_CHANGE_MATCH,
-        vol.Required("old_tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
-        vol.Required("tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Optional("confirm_device_change"): bool,
+        vol.Required("old_tvmaze_id"): _show_id,
+        vol.Required("tvmaze_id"): _show_id,
         vol.Required("query"): vol.All(str, vol.Length(min=1, max=100)),
     }
 )
@@ -231,7 +247,7 @@ async def websocket_change_match(
         connection.send_error(msg["id"], "unknown_show", "That show is not configured")
         return
 
-    client = TVMazeClient(async_get_clientsession(hass))
+    client = TVMazeClient(async_get_clientsession(hass), request_pacer(hass))
     try:
         candidates = await client.async_search_shows(query)
     except TVMazeError as err:
@@ -268,20 +284,31 @@ async def websocket_change_match(
         )
         return
 
+    if old_id != selected_id and msg.get("confirm_device_change") is not True:
+        connection.send_error(
+            msg["id"],
+            "confirmation_required",
+            "Confirm the device change and review automation and card references.",
+        )
+        return
     replacement = candidate.as_configured_show(query)
     shows = tuple(replacement if show.tvmaze_id == old_id else show for show in current)
     if shows == current:
-        connection.send_result(msg["id"], {**_config_payload(entry), "reloaded": True})
+        connection.send_result(
+            msg["id"], {**_config_payload(hass, entry), "reloaded": True}
+        )
         return
     reloaded = await _async_replace_shows(hass, entry, shows)
-    connection.send_result(msg["id"], {**_config_payload(entry), "reloaded": reloaded})
+    connection.send_result(
+        msg["id"], {**_config_payload(hass, entry), "reloaded": reloaded}
+    )
 
 
 @require_admin
 @websocket_command(
     {
         vol.Required("type"): WS_REMOVE,
-        vol.Required("tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Required("tvmaze_id"): _show_id,
     }
 )
 @async_response
@@ -306,7 +333,9 @@ async def websocket_remove(
 
     shows = tuple(show for show in current if show.tvmaze_id != tvmaze_id)
     reloaded = await _async_replace_shows(hass, entry, shows)
-    connection.send_result(msg["id"], {**_config_payload(entry), "reloaded": reloaded})
+    connection.send_result(
+        msg["id"], {**_config_payload(hass, entry), "reloaded": reloaded}
+    )
 
 
 def _entry(hass: HomeAssistant) -> ConfigEntry | None:
@@ -334,26 +363,23 @@ async def _async_replace_shows(
     """Persist a replacement show list and reload the entry."""
     options = dict(entry.options)
     options[CONF_SHOWS] = [show.as_dict() for show in shows]
+    options[CONF_CALENDARS] = retained_calendars(entry.options, shows)
     options[CONF_POLL_INTERVAL] = _entry_poll_interval(entry)
-    hass.config_entries.async_update_entry(entry, options=options)
-    reload_key = f"{DOMAIN}_management_reload_{entry.entry_id}"
-    hass.data[reload_key] = True
-    try:
-        return await hass.config_entries.async_reload(entry.entry_id)
-    except Exception:  # Home Assistant owns reload failures; keep the saved options.
-        _LOGGER.exception(
-            "Unable to reload TV Show Monitor after updating followed shows"
-        )
-        return False
-    finally:
-        hass.data.pop(reload_key, None)
+    return await async_reload_options(hass, entry, options)
 
 
-def _config_payload(entry: ConfigEntry) -> dict[str, Any]:
+def _config_payload(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
     """Return frontend-safe management configuration."""
     shows = _entry_shows(entry)
     return {
-        "shows": [show.as_dict() for show in shows],
+        "shows": [
+            {
+                **show.as_dict(),
+                "label": show.label,
+                "references": affected_references(hass, show.tvmaze_id),
+            }
+            for show in shows
+        ],
         "show_count": len(shows),
         "max_shows": MAX_SHOWS,
     }
@@ -371,6 +397,6 @@ def _candidate_payload(
         "status": candidate.status,
         "network": candidate.network,
         "country": candidate.country,
-        "label": candidate.label,
+        "label": candidate.as_configured_show(candidate.name).label,
         "already_added": already_added,
     }

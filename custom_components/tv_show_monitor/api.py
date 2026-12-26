@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import date
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
@@ -19,7 +18,8 @@ from .const import (
     EpisodeInfo,
     ShowScheduleInfo,
 )
-from .schedule import parse_stamp
+from .pacing import RequestPacer
+from .schedule import validate_airing
 
 _LOGGER = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 15
@@ -60,28 +60,35 @@ class ShowSearchCandidate:
 
     def as_configured_show(self, entered_name: str) -> ConfiguredShow:
         """Convert this candidate into persistent configuration."""
-        return ConfiguredShow(self.tvmaze_id, self.name, entered_name, self.url)
+        return ConfiguredShow(
+            self.tvmaze_id,
+            self.name,
+            entered_name,
+            self.url,
+            self.premiered,
+            self.network,
+            self.country,
+        )
 
     @property
     def label(self) -> str:
         """Return a compact human-readable candidate label."""
-        details: list[str] = []
-        if self.premiered:
-            details.append(self.premiered[:4])
-        if self.country:
-            details.append(self.country)
-        if self.network:
-            details.append(self.network)
-        if self.status:
-            details.append(self.status)
-        return f"{self.name} — {' · '.join(details)}" if details else self.name
+        label = self.as_configured_show(self.name).label
+        return f"{label} · {self.status}" if self.status else label
 
 
 class TVMazeClient:
     """Small typed client using Home Assistant's shared aiohttp session."""
 
-    def __init__(self, session: ClientSession) -> None:
+    def __init__(
+        self, session: ClientSession, pacer: RequestPacer | None = None
+    ) -> None:
         self._session = session
+        self._pacer = pacer
+
+    async def _async_wait_for_request_slot(self) -> None:
+        if self._pacer is not None:
+            await self._pacer.async_wait()
 
     async def async_search_shows(self, query: str) -> list[ShowSearchCandidate]:
         """Return ranked TVmaze search candidates for a title."""
@@ -97,7 +104,8 @@ class TVMazeClient:
             show_id = show.get("id")
             name = show.get("name")
             if (
-                not isinstance(show_id, int)
+                type(show_id) is not int
+                or show_id <= 0
                 or not isinstance(name, str)
                 or not name.strip()
             ):
@@ -131,7 +139,11 @@ class TVMazeClient:
         )
         if not isinstance(payload, dict):
             raise TVMazeResponseError("Unexpected show response")
-        if payload.get("id") != tvmaze_id or not isinstance(payload.get("name"), str):
+        if (
+            type(payload.get("id")) is not int
+            or payload["id"] != tvmaze_id
+            or not isinstance(payload.get("name"), str)
+        ):
             raise TVMazeResponseError("Show response is missing required data")
 
         embedded = payload.get("_embedded")
@@ -192,17 +204,12 @@ class TVMazeClient:
                 continue
             episode = _parse_episode(item)
             if episode is not None:
-                try:
-                    date.fromisoformat(episode.air_date)
-                except ValueError as err:
-                    raise TVMazeResponseError("Invalid date in episode list") from err
-                if episode.air_stamp and parse_stamp(episode.air_stamp) is None:
-                    raise TVMazeResponseError("Invalid timestamp in episode list")
                 episodes.append(episode)
         return tuple(episodes)
 
     async def _async_get(self, path: str, *, params: dict[str, str | list[str]]) -> Any:
         for attempt in range(MAX_RETRIES + 1):
+            await self._async_wait_for_request_slot()
             retry_delay: float | None = None
             try:
                 async with asyncio.timeout(REQUEST_TIMEOUT):
@@ -216,9 +223,11 @@ class TVMazeClient:
                     )
                     async with response:
                         if response.status == 429:
+                            retry_delay = _retry_delay(response)
+                            if self._pacer is not None:
+                                self._pacer.defer(retry_delay)
                             if attempt >= MAX_RETRIES:
                                 raise TVMazeRateLimitError("TVmaze rate limit exceeded")
-                            retry_delay = _retry_delay(response)
                             _LOGGER.warning(
                                 "TVmaze rate limited a request; retrying in %.1f seconds",
                                 retry_delay,
@@ -270,12 +279,21 @@ def _parse_episode(value: Any) -> EpisodeInfo | None:
     name = value.get("name")
     air_date = value.get("airdate")
     if (
-        not isinstance(episode_id, int)
+        type(episode_id) is not int
+        or episode_id <= 0
         or not isinstance(name, str)
         or not isinstance(air_date, str)
         or not air_date
     ):
         raise TVMazeResponseError("Episode is missing required data")
+    # The embedded pointers are committed even if the separate list request
+    # fails. Validate both sources before they can replace the last good date.
+    air_time = _optional_str(value, "airtime")
+    air_stamp = _optional_str(value, "airstamp")
+    try:
+        validate_airing(air_date, air_time, air_stamp)
+    except ValueError as err:
+        raise TVMazeResponseError("Invalid episode date, time or timestamp") from err
     return EpisodeInfo(
         episode_id=episode_id,
         name=name,
@@ -283,8 +301,8 @@ def _parse_episode(value: Any) -> EpisodeInfo | None:
         number=_optional_int(value, "number"),
         episode_type=_optional_str(value, "type"),
         air_date=air_date,
-        air_time=_optional_str(value, "airtime"),
-        air_stamp=_optional_str(value, "airstamp"),
+        air_time=air_time,
+        air_stamp=air_stamp,
         runtime=_optional_int(value, "runtime"),
         url=_optional_str(value, "url"),
     )
@@ -402,7 +420,7 @@ def _optional_int(data: dict[str, Any], key: str) -> int | None:
     value = data.get(key)
     if value is None:
         return None
-    if not isinstance(value, int):
+    if type(value) is not int:
         raise TVMazeResponseError(f"Episode contains invalid {key}")
     return value
 

@@ -26,6 +26,7 @@ from .const import (
 )
 from .coordinator import TVShowMonitorCoordinator
 from .entity import TVShowMonitorEntity
+from .schedule import episode_stamp
 
 
 async def async_setup_entry(
@@ -137,6 +138,7 @@ class TVShowNextEpisodeSensor(TVShowMonitorEntity, SensorEntity):
             "tv_show_monitor_entity": True,
             "tvmaze_show_id": result.show.tvmaze_id,
             "show_name": result.show.canonical_name,
+            "show_label": result.show.label,
             "show_url": result.show.show_url,
             "show_status": state.show_status,
             "ended_date": state.ended_date,
@@ -144,11 +146,8 @@ class TVShowNextEpisodeSensor(TVShowMonitorEntity, SensorEntity):
             "web_channel": state.web_channel_name,
             "schedule_days": list(state.schedule_days),
             "schedule_time": state.schedule_time,
-            "poll_interval_hours": (
-                self.coordinator.update_interval.total_seconds() / 3600
-                if self.coordinator.update_interval is not None
-                else None
-            ),
+            "poll_interval_hours": self.coordinator.poll_interval.total_seconds()
+            / 3600,
             "last_successful_update": state.last_successful_update,
             "last_update_attempt": state.last_update_attempt,
             "last_attempt_successful": state.last_attempt_successful,
@@ -173,6 +172,7 @@ class TVShowNextEpisodeSensor(TVShowMonitorEntity, SensorEntity):
                     "air_time": episode.air_time,
                     "air_stamp": episode.air_stamp,
                     "next_airing": episode.air_stamp,
+                    "airtime_confirmed": episode_stamp(episode) is not None,
                     "runtime": episode.runtime,
                     "episode_url": episode.url,
                 }

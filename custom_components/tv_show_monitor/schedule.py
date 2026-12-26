@@ -25,9 +25,24 @@ def parse_stamp(value: str | None) -> datetime | None:
         return None
     try:
         stamp = datetime.fromisoformat(value)
-        return stamp.astimezone(UTC) if stamp.tzinfo is not None else None
+        if stamp.tzinfo is None:
+            return None
+        utc = stamp.astimezone(UTC)
+        # Leave room for local offsets, lead times and calendar end boundaries.
+        return utc if 1 < utc.year < 9999 else None
     except ValueError, OverflowError:
         return None
+
+
+def validate_airing(air_date: str, air_time: str | None, air_stamp: str | None) -> None:
+    """Validate published dates and instants from TVmaze and saved snapshots."""
+    day = date.fromisoformat(air_date)
+    if not 1 < day.year < 9999 or day.isoformat() != air_date:
+        raise ValueError("Invalid episode date")
+    if air_time:
+        time.fromisoformat(air_time)
+    if air_stamp and parse_stamp(air_stamp) is None:
+        raise ValueError("Invalid episode timestamp")
 
 
 def episode_stamp(episode: EpisodeInfo) -> datetime | None:
@@ -120,6 +135,25 @@ def bounded_episodes(
     )
 
 
+def confirmed_date_only_progression(
+    old: EpisodeInfo | None, schedule: ShowScheduleInfo, now: datetime, zone: ZoneInfo
+) -> bool:
+    """A verified previous pointer can advance without an exact airing time."""
+    previous = schedule.previous_episode
+    return (
+        old is not None
+        and previous is not None
+        and old.episode_id == previous.episode_id
+        and old.air_date == previous.air_date == now.astimezone(zone).date().isoformat()
+        and episode_stamp(old) is None
+        and episode_stamp(previous) is None
+        and (
+            schedule.next_episode is None
+            or schedule.next_episode.episode_id != old.episode_id
+        )
+    )
+
+
 def reconcile_episode_cache(
     state: LastKnownState,
     schedule: ShowScheduleInfo,
@@ -145,7 +179,14 @@ def reconcile_episode_cache(
     if next_episode is not None:
         episodes[next_episode.episode_id] = next_episode
         unconfirmed.discard(next_episode.episode_id)
-    elif state.episode is not None and not has_aired(state.episode, now, zone):
+    elif (
+        state.episode is not None
+        and not has_aired(state.episode, now, zone)
+        and not (
+            verified
+            and confirmed_date_only_progression(state.episode, schedule, now, zone)
+        )
+    ):
         unconfirmed.add(state.episode.episode_id)
 
     # Preserve ordinary progression, even when only the previous pointer
@@ -189,11 +230,36 @@ def episode_list_error(schedule: ShowScheduleInfo) -> str | None:
     return None
 
 
+def refresh_period(
+    state: LastKnownState, now: datetime, poll_interval: timedelta, zone: ZoneInfo
+) -> timedelta:
+    """Recheck dormant series independently of the active series' cadence."""
+    if (
+        state.show_status == "Ended"
+        and state.episode is None
+        and not state.episodes_error
+        and state.last_attempt_successful is not False
+        and not has_upcoming_episodes(state, now, zone)
+    ):
+        return timedelta(days=ENDED_RECHECK_DAYS)
+    return poll_interval
+
+
+def freshness_expires(
+    state: LastKnownState, now: datetime, poll_interval: timedelta, zone: ZoneInfo
+) -> datetime | None:
+    """The instant a previously verified schedule becomes outdated."""
+    if (verified := parse_stamp(state.episodes_verified_at)) is None:
+        return None
+    return (
+        verified + refresh_period(state, now, poll_interval, zone) + timedelta(hours=1)
+    )
+
+
 def schedule_freshness(
     state: LastKnownState, now: datetime, poll_interval: timedelta, zone: ZoneInfo
 ) -> str:
     """Classify failed, outdated, unverified and verified data consistently."""
-    verified = parse_stamp(state.episodes_verified_at)
     if state.consecutive_not_found >= MISSING_SHOW_404_THRESHOLD:
         return "unavailable"
     if (
@@ -202,16 +268,10 @@ def schedule_freshness(
         or state.unconfirmed_episode_ids
     ):
         return "stale" if state.has_successful_value else "unavailable"
-    if verified is None:
+    expires = freshness_expires(state, now, poll_interval, zone)
+    if expires is None:
         return "unverified"
-    interval = (
-        max(poll_interval, timedelta(days=ENDED_RECHECK_DAYS))
-        if state.show_status == "Ended"
-        and state.episode is None
-        and not has_upcoming_episodes(state, now, zone)
-        else poll_interval
-    )
-    return "stale" if now - verified > interval + timedelta(hours=1) else "fresh"
+    return "stale" if now >= expires else "fresh"
 
 
 def has_upcoming_episodes(state: LastKnownState, now: datetime, zone: ZoneInfo) -> bool:

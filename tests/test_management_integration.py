@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.helpers import device_registry as dr
@@ -17,6 +18,7 @@ from custom_components.tv_show_monitor.const import (
     DOMAIN,
     ShowScheduleInfo,
 )
+from custom_components.tv_show_monitor.management import async_reload_options
 from custom_components.tv_show_monitor.websocket_api import (
     WS_ADD,
     WS_CHANGE_MATCH,
@@ -213,6 +215,7 @@ async def test_websocket_rematch_replaces_entity_device_and_cache(
         await client.send_json_auto_id(
             {
                 "type": WS_CHANGE_MATCH,
+                "confirm_device_change": True,
                 "old_tvmaze_id": 216,
                 "tvmaze_id": 4,
                 "query": "Severance revised",
@@ -232,3 +235,59 @@ async def test_websocket_rematch_replaces_entity_device_and_cache(
         assert set(stored["shows"]) == {"4"}
         assert [show["tvmaze_id"] for show in entry.options[CONF_SHOWS]] == [4]
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_overlapping_edits_keep_the_viewer_registered_until_latest_options_load(
+    hass, severance
+):
+    """Apply a second edit during the new show's initial fetch."""
+    first_show = severance.as_dict()
+    second_show = _candidate(2, "Doctor Who").as_configured_show("Doctor Who").as_dict()
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_SHOWS: [first_show]},
+        options={CONF_SHOWS: [first_show], CONF_POLL_INTERVAL: 24},
+    )
+    entry.add_to_hass(hass)
+    assert await async_setup_component(hass, "frontend", {})
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def lookup(show_id):
+        if show_id == 2:
+            started.set()
+            await release.wait()
+        return ShowScheduleInfo("Running", None, None, episode_list=())
+
+    with (
+        patch("custom_components.tv_show_monitor.RateLimitedTVMazeClient") as provider,
+        patch(
+            "custom_components.tv_show_monitor.async_unregister_frontend"
+        ) as unregister,
+    ):
+        fetch = provider.return_value.async_get_show_schedule = AsyncMock(
+            side_effect=lookup
+        )
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        added = hass.async_create_task(
+            async_reload_options(
+                hass, entry, {**entry.options, CONF_SHOWS: [first_show, second_show]}
+            )
+        )
+        await asyncio.wait_for(started.wait(), 5)
+        removed = hass.async_create_task(
+            async_reload_options(
+                hass, entry, {**entry.options, CONF_SHOWS: [second_show]}
+            )
+        )
+        await asyncio.sleep(0)
+        release.set()
+        assert all(await asyncio.gather(added, removed))
+        await hass.async_block_till_done()
+        unregister.assert_not_called()
+        assert [show.tvmaze_id for show in entry.runtime_data.coordinator.shows] == [2]
+        assert set(_entity_ids(hass, entry)) == {f"{DOMAIN}_2_next_episode"}
+        assert fetch.await_count == 2
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        unregister.assert_called_once_with(hass)

@@ -4,12 +4,12 @@
     "step": {
       "user": {
         "title": "Set up TV Show Monitor",
-        "description": "Enter one TV show per line. Clear title matches are selected automatically; ambiguous TVmaze results are shown for you to choose.",
+        "description": "Enter one show per line. For multiple shows, review the editions before saving. For a single title, clear matches are selected automatically.",
         "data": {
           "show_names": "TV show names"
         },
         "data_description": {
-          "show_names": "One show per line, up to 50 shows. Blank lines and exact case-insensitive duplicates are ignored."
+          "show_names": "Enter up to 50 titles. Blank lines are ignored. Repeat a title to select two different editions."
         }
       },
       "select_show": {
@@ -17,6 +17,23 @@
         "description": "TVmaze returned more than one plausible match for “{title}”. Choose the correct show.",
         "data": {
           "candidate_id": "TVmaze match"
+        }
+      },
+      "review": {
+        "title": "Review your shows",
+        "description": "{count} of 50 titles · {pending} needing attention\n\n{matches}\n\nChoose a line to change it. Leave the field empty to resolve the next warning, or save the list when all lines have a check mark. Closing this window discards the entire draft.",
+        "data": {
+          "edit_row": "Line to change",
+          "retry_failed": "Retry interrupted searches"
+        }
+      },
+      "edit_import": {
+        "title": "Review line {number}",
+        "description": "Choose an edition for “{title}” or edit the title to search again. Other selections will stay in place.",
+        "data": {
+          "show_name": "Search title",
+          "candidate_id": "TVmaze edition",
+          "omit": "Omit this line"
         }
       }
     },
@@ -27,23 +44,28 @@
       "duplicate_resolved_show": "“{title}” resolves to a TVmaze show already in this list.",
       "already_configured_show": "One or more resolved TVmaze shows are already configured.",
       "cannot_connect": "Could not connect to TVmaze while resolving “{title}”. Try again later.",
-      "invalid_selection": "That selection is no longer available. Try again."
+      "invalid_selection": "That selection is no longer available. Try again.",
+      "choose_match": "Choose an edition, change the title or omit the line."
     },
     "abort": {
       "already_configured": "TV Show Monitor is already configured. Edit its options to change the show list."
+    },
+    "progress": {
+      "search_titles": "Checking {count} titles with TVmaze. You can review the matches before saving."
     }
   },
   "options": {
     "step": {
       "init": {
         "title": "TV Show Monitor options",
-        "description": "Following {show_count} shows. Current polling interval: {poll_interval} hours.",
+        "description": "Following {show_count} of 50 shows. TVmaze is checked every {poll_interval} hours.",
         "menu_options": {
           "add_show": "Add show",
           "remove_show": "Remove show",
           "change_match": "Change TVmaze match",
           "poll_interval": "Polling interval",
-          "reminders": "Advance reminders"
+          "reminders": "Advance reminders",
+          "calendars": "Episode calendars"
         }
       },
       "add_show": {
@@ -104,6 +126,20 @@
         "data": {
           "reminder_leads": "Lead times"
         }
+      },
+      "confirm_change": {
+        "title": "Replace this show and its device?",
+        "description": "Current match  \n{old_show}\n\nReplacement  \n{new_show}\n\nThe old sensor and device will be removed. Known references include {references}. Home Assistant may not list every reference. Reselect the replacement device under **Shows** in automations, select any shared calendar again and update sensor references and card IDs. Automations and cards will not be edited for you.\n\nLeave the switch off to return without saving.",
+        "data": {
+          "confirm_device_change": "Replace the device and save the new match"
+        }
+      },
+      "calendars": {
+        "title": "Episode calendars",
+        "description": "Create a separate read-only calendar for each selected show. Anyone who can read its calendar can see the episodes, even if they cannot read the show sensor. Review calendar access and dashboard sharing. New shows and replacement matches stay off. Clear all selections to turn calendars off.",
+        "data": {
+          "calendar_shows": "Shows to publish as calendars"
+        }
       }
     },
     "error": {
@@ -161,9 +197,18 @@
           }
         }
       }
+    },
+    "calendar": {
+      "episodes": {
+        "name": "Episodes"
+      }
     }
   },
   "issues": {
+    "storage_unavailable": {
+      "title": "TV Show Monitor cannot verify its saved schedule",
+      "description": "Recent updates and delivered reminders may be lost after a restart. Check the storage status in integration diagnostics, available space, file permissions and Home Assistant logs. If the cache could not be read, writes are paused to protect it. Back up your configuration and restore a valid cache if necessary, then reload the integration. A successful save clears this warning."
+    },
     "show_missing": {
       "title": "TVmaze can no longer find {show_name}",
       "description": "TV Show Monitor has received at least three not-found responses for {show_name} (TVmaze ID {tvmaze_id}). The sensor has been marked unavailable so old schedule data is not presented as current. Open the integration's Configure menu and either use Change TVmaze match to select the show again or remove it if it should no longer be monitored. The existing last-good data is retained and the warning clears automatically if this TVmaze ID starts working again."

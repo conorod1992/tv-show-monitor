@@ -78,7 +78,9 @@ async def test_config_returns_authoritative_show_list(hass, hass_ws_client, seve
     response = await client.receive_json()
 
     assert response["success"] is True
-    assert response["result"]["shows"] == [severance.as_dict()]
+    assert response["result"]["shows"] == [
+        {**severance.as_dict(), "label": "Severance · TVmaze #216", "references": []}
+    ]
     assert response["result"]["show_count"] == 1
     assert response["result"]["max_shows"] == 50
 
@@ -101,7 +103,12 @@ async def test_search_marks_already_configured_results(hass, hass_ws_client, sev
 
     assert response["success"] is True
     assert response["result"]["query"] == "Severance"
-    assert response["result"]["candidates"][0]["already_added"] is True
+    first = response["result"]["candidates"][0]
+    assert first["already_added"] is True
+    assert (
+        first["label"] == "Severance (2022, Test Network, United States) · TVmaze #216"
+    )
+    assert first["status"] == "Running"
     assert response["result"]["candidates"][1]["already_added"] is False
     search.assert_awaited_once_with("Severance")
 
@@ -207,7 +214,7 @@ async def test_management_reload_flag_is_scoped_and_cleared(
     observed = []
 
     async def reload_entry(_entry_id):
-        observed.append(hass.data.get(key))
+        observed.append(key in hass.data)
         return True
 
     with patch.object(hass.config_entries, "async_reload", side_effect=reload_entry):
@@ -274,6 +281,7 @@ async def test_change_match_replaces_only_selected_show(
         await client.send_json_auto_id(
             {
                 "type": WS_CHANGE_MATCH,
+                "confirm_device_change": True,
                 "old_tvmaze_id": 216,
                 "tvmaze_id": 4,
                 "query": "Severance (2026)",
@@ -375,3 +383,45 @@ async def test_change_match_does_not_resurrect_a_deleted_show(
     assert response["error"]["code"] == "unknown_show"
     assert entry.options[CONF_SHOWS] == []
     reload_entry.assert_not_awaited()
+
+
+async def test_rematch_requires_consent_before_changing_device(
+    hass, hass_ws_client, severance
+):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SHOWS: [severance.as_dict()]})
+    entry.add_to_hass(hass)
+    client = await _management_client(hass, hass_ws_client)
+    with (
+        patch.object(
+            TVMazeClient, "async_search_shows", return_value=[candidate(4, "New match")]
+        ),
+        patch.object(hass.config_entries, "async_reload") as reload,
+    ):
+        await client.send_json_auto_id(
+            {
+                "type": WS_CHANGE_MATCH,
+                "old_tvmaze_id": 216,
+                "tvmaze_id": 4,
+                "query": "New match",
+            }
+        )
+        reply = await client.receive_json()
+        assert reply["error"]["code"] == "confirmation_required"
+        assert not entry.options
+        reload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("bad_id", [True, 1.5, "1.5", 0])
+async def test_invalid_identity_never_removes_another_show(
+    hass, hass_ws_client, bad_id
+):
+    show = candidate(1, "One").as_configured_show("One").as_dict()
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SHOWS: [show]})
+    entry.add_to_hass(hass)
+    client = await _management_client(hass, hass_ws_client)
+    with patch.object(hass.config_entries, "async_reload", return_value=True) as reload:
+        await client.send_json_auto_id({"type": WS_REMOVE, "tvmaze_id": bad_id})
+        response = await client.receive_json()
+    assert not response["success"]
+    assert entry.options.get(CONF_SHOWS, entry.data[CONF_SHOWS]) == [show]
+    reload.assert_not_awaited()

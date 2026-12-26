@@ -18,7 +18,6 @@ from homeassistant.helpers.event import (
     async_track_point_in_time,
     async_track_time_change,
 )
-from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
@@ -34,6 +33,8 @@ from .const import (
     EVENT_SCHEDULE_CHANGED,
     EVENT_STATUS_CHANGED,
     MAX_EVENT_KEYS,
+    MAX_RECENT_EPISODES,
+    MAX_UPCOMING_EPISODES,
     MISSING_SHOW_404_THRESHOLD,
     NEW_EPISODES_SCHEDULED,
     REMINDER_LEADS,
@@ -46,17 +47,26 @@ from .const import (
     EpisodeInfo,
     LastKnownState,
     ShowUpdateResult,
+    utc_now_iso,
 )
-from .repairs import async_create_missing_show_issue, async_delete_missing_show_issue
+from .persistence import ScheduleStore, restore_state
+from .repairs import (
+    async_create_missing_show_issue,
+    async_delete_missing_show_issue,
+    async_storage_issue,
+)
 from .schedule import (
     actionable_episodes,
+    confirmed_date_only_progression,
     episode_list_error,
     episode_stamp,
+    freshness_expires,
     has_aired,
     has_upcoming_episodes,
     local_date,
     parse_stamp,
     reconcile_episode_cache,
+    refresh_period,
     schedule_freshness,
     summarize,
 )
@@ -66,6 +76,9 @@ MAX_CONCURRENT_REQUESTS = 5
 AIRING_EVENT_CATCH_UP_WINDOW = timedelta(hours=6)
 AIRING_TRIGGER_GRACE = timedelta(minutes=2)
 REMINDER_TIMER_GRACE = timedelta(minutes=2)
+# Each cached episode and the separate next pointer can be checked again
+# for both today's announcement and an airing missed during downtime.
+_CATCH_UP_RESERVE = 2 * (MAX_RECENT_EPISODES + MAX_UPCOMING_EPISODES + 1)
 UTC_ZONE = ZoneInfo("UTC")
 
 
@@ -87,19 +100,34 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             _LOGGER,
             config_entry=config_entry,
             name=DOMAIN,
-            update_interval=timedelta(hours=poll_interval_hours),
+            # One deadline per library, derived from persisted per-show attempts.
+            # A new coordinator must not restart the clock for unchanged shows.
+            update_interval=None,
             always_update=False,
         )
+        self.poll_interval = timedelta(hours=poll_interval_hours)
+        self._cancel_poll: Callable[[], None] | None = None
+        self._cancel_freshness: Callable[[], None] | None = None
         self.client = client
         self.shows = shows
         self._entry_id = config_entry.entry_id
         self._entry = config_entry
         self._skip_initial_unchanged = skip_initial_unchanged
         self._states: dict[int, LastKnownState] = {}
-        self._store: Store[dict[str, object]] = Store(
-            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{config_entry.entry_id}"
+        self._store = ScheduleStore(
+            hass,
+            STORAGE_VERSION,
+            f"{STORAGE_KEY_PREFIX}.{config_entry.entry_id}",
+            atomic_writes=True,
         )
         self._storage_writes_enabled = True
+        self._persisted: dict[int, LastKnownState] = {}
+        self._storage_status = "not_loaded"
+        self._last_load: str | None = None
+        self._last_save: str | None = None
+        self._save_requested = False
+        self._saving = False
+        self._update_queued = False
         self._save_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
         self._show_refresh_tasks: set[asyncio.Task[None]] = set()
@@ -131,37 +159,72 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 EVENT_HOMEASSISTANT_STARTED, self._handle_homeassistant_started
             )
         try:
-            stored = await self._store.async_load() or {}
-        except Exception as err:  # Storage backends can raise implementation errors.
-            self._storage_writes_enabled = False
-            _LOGGER.error(
-                "Unable to load TV Show Monitor persistent state; persistent writes "
-                "are disabled until the integration is reloaded: %s",
-                err,
-            )
+            stored = await self._store.async_load()
+        except Exception as err:
+            self._block_writes("read_failed")
+            _LOGGER.error("Unable to load TV Show Monitor cache: %s", err)
             self._ensure_day_listener()
             return
 
-        raw_states = stored.get("shows", {})
-        if isinstance(raw_states, dict):
-            for show in self.shows:
-                raw = raw_states.get(str(show.tvmaze_id))
-                if isinstance(raw, dict):
-                    try:
-                        state = LastKnownState.from_dict(raw)
-                    except KeyError, TypeError, ValueError:
-                        _LOGGER.warning(
-                            "Ignoring invalid persisted state for TVmaze show ID %s",
-                            show.tvmaze_id,
-                        )
-                    else:
-                        self._states[show.tvmaze_id] = state
-                        if state.consecutive_not_found >= MISSING_SHOW_404_THRESHOLD:
-                            async_create_missing_show_issue(
-                                self.hass, self._entry_id, show
-                            )
+        if stored is None or stored == {}:
+            stored = {"shows": {}}
+        raw_states = stored.get("shows") if isinstance(stored, dict) else None
+        if not isinstance(raw_states, dict):
+            self._block_writes("invalid_cache")
+            self._ensure_day_listener()
+            return
+        configured = {show.tvmaze_id: show for show in self.shows}
+        for key, raw in raw_states.items():
+            try:
+                if (
+                    not isinstance(key, str)
+                    or not key.isdecimal()
+                    or not isinstance(raw, dict)
+                ):
+                    raise ValueError("Invalid show record")
+                show_id = int(key)
+                if show_id <= 0 or str(show_id) != key:
+                    raise ValueError("Invalid show key")
+                state = restore_state(raw)
+            except KeyError, TypeError, ValueError, OverflowError:
+                self._block_writes("invalid_cache")
+                continue
+            if (show := configured.get(show_id)) is None:
+                continue
+            self._persisted[show_id] = state
+            self._states[show_id] = _normalize_delivery_markers(state)
+            if state.consecutive_not_found >= MISSING_SHOW_404_THRESHOLD:
+                async_create_missing_show_issue(self.hass, self._entry_id, show)
         self._ensure_day_listener()
-        await self._async_save()
+        if self._storage_writes_enabled:
+            self._last_load = utc_now_iso()
+            self._storage_status = "loaded"
+            if len(raw_states) != len(self._states) or self._states != self._persisted:
+                await self._async_save()
+
+    def _block_writes(self, reason: str) -> None:
+        if self._storage_writes_enabled:
+            _LOGGER.error(
+                "Protecting the TV Show Monitor cache until reload (%s)", reason
+            )
+            self._storage_writes_enabled = False
+            self._storage_status = reason
+            async_storage_issue(self.hass, self._entry_id, failed=True)
+
+    def persistence_diagnostics(self) -> dict[str, object]:
+        """Describe only verified persistence, without raw errors or file paths."""
+        return {
+            "status": self._storage_status,
+            "writes_enabled": self._storage_writes_enabled,
+            "last_successful_load": self._last_load,
+            "last_successful_save": self._last_save,
+            "current_snapshot_saved": self._storage_status in {"loaded", "saved"}
+            and self._states == self._persisted,
+        }
+
+    def persisted_state(self, show_id: int) -> LastKnownState | None:
+        """Return the last state read or written successfully."""
+        return self._persisted.get(show_id)
 
     @callback
     def _handle_homeassistant_started(self, _event: object) -> None:
@@ -176,18 +239,26 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         for show in self.shows:
             changed |= self._check_episode_events(show)
         if changed:
-            self.hass.async_create_task(self._async_save())
+            self._queue_save()
+        self._queue_update()
 
     async def _async_update_data(self) -> dict[int, ShowUpdateResult]:
-        """Refresh due shows, preserving last-good state on errors."""
+        """Run an initial or explicit refresh through Core's usual coordinator."""
         async with self._refresh_lock:
-            if not self._closed:
-                await self._async_refresh_due_shows()
+            return await self._refresh(scheduled=False)
+
+    async def _refresh(self, *, scheduled: bool) -> dict[int, ShowUpdateResult]:
+        """Serialize manual refresh, polling and shutdown around the same cache."""
+        if not self._closed:
+            try:
+                await self._async_refresh_due_shows(scheduled=scheduled)
                 if not self._initial_schedule_ready and not self._closed:
                     self._initial_schedule_ready = True
                     for show in self.shows:
                         self._check_episode_events(show)
                 await self._async_save()
+            finally:
+                self._schedule_maintenance()
         return {
             show.tvmaze_id: ShowUpdateResult(
                 show, self._states.get(show.tvmaze_id, LastKnownState())
@@ -195,7 +266,69 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             for show in self.shows
         }
 
-    async def _async_refresh_due_shows(self) -> None:
+    def _next_poll(self, state: LastKnownState, now: datetime) -> datetime | None:
+        attempt = parse_stamp(state.last_update_attempt) or parse_stamp(
+            state.last_successful_update
+        )
+        if attempt is None:
+            return None
+        return attempt + refresh_period(state, now, self.poll_interval, self.zone)
+
+    @callback
+    def _schedule_maintenance(self) -> None:
+        """Wake at the first due show and independently at the next freshness boundary."""
+        if self._cancel_poll:
+            self._cancel_poll()
+            self._cancel_poll = None
+        if self._cancel_freshness:
+            self._cancel_freshness()
+            self._cancel_freshness = None
+        if self._closed or not self._states:
+            return
+        now = datetime.now(UTC)
+        if self._entry.pref_disable_polling is not True:
+            due = min(
+                self._next_poll(state, now) or now for state in self._states.values()
+            )
+            # The floor protects against an overdue deadline after a long refresh.
+            self._cancel_poll = async_track_point_in_time(
+                self.hass, self._handle_poll, max(due, now + timedelta(seconds=1))
+            )
+        expires = min(
+            (
+                when
+                for state in self._states.values()
+                if (
+                    when := freshness_expires(state, now, self.poll_interval, self.zone)
+                )
+                is not None
+                and when > now
+            ),
+            default=None,
+        )
+        if expires is not None:
+            self._cancel_freshness = async_track_point_in_time(
+                self.hass, self._handle_freshness, expires
+            )
+
+    async def _handle_poll(self, _scheduled_at: datetime) -> None:
+        self._cancel_poll = None
+        async with self._refresh_lock:
+            if self._closed or self._entry.pref_disable_polling is True:
+                return
+            data = await self._refresh(scheduled=True)
+            if not self._closed:
+                self.async_set_updated_data(data)
+
+    @callback
+    def _handle_freshness(self, _scheduled_at: datetime) -> None:
+        self._cancel_freshness = None
+        if self._closed:
+            return
+        self.async_update_listeners()
+        self._schedule_maintenance()
+
+    async def _async_refresh_due_shows(self, *, scheduled: bool) -> None:
         """Track the per-show request tasks so unload can cancel the cycle."""
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         now = datetime.now(UTC)
@@ -205,8 +338,19 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             async with asyncio.TaskGroup() as group:
                 for show in self.shows:
                     state = self._states.get(show.tvmaze_id, LastKnownState())
-                    if _should_skip_ended_refresh(state, now, self.zone) or (
-                        skip_cached and state.has_successful_value
+                    due = self._next_poll(state, now)
+                    if scheduled:
+                        if due is not None and due > now:
+                            continue
+                    elif not self._initial_schedule_ready and (
+                        _should_skip_ended_refresh(state, now, self.zone)
+                        or (
+                            skip_cached
+                            and state.has_successful_value
+                            and state.last_attempt_successful is not False
+                            and not state.episodes_error
+                            and (due is None or due > now)
+                        )
                     ):
                         continue
                     task = group.create_task(
@@ -223,7 +367,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             self.data.values(),
             datetime.now(UTC),
             self.zone,
-            self.update_interval or timedelta(hours=24),
+            self.poll_interval,
         )
 
     @property
@@ -307,7 +451,14 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 async_delete_missing_show_issue(
                     self.hass, self._entry_id, show.tvmaze_id
                 )
-                if previous.has_successful_value:
+                list_error = episode_list_error(schedule)
+                verified = schedule.episode_list is not None and list_error is None
+                if previous.has_successful_value and not (
+                    verified
+                    and confirmed_date_only_progression(
+                        previous.episode, schedule, refreshed_at, self.zone
+                    )
+                ):
                     change_type = _schedule_change_type(
                         previous.episode, schedule.next_episode, refreshed_at, self.zone
                     )
@@ -329,8 +480,6 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                     schedule.next_episode, self.hass.config.time_zone
                 )
                 airing_key = _episode_airing_key(schedule.next_episode)
-                list_error = episode_list_error(schedule)
-                verified = schedule.episode_list is not None and list_error is None
                 episodes, truncated, unconfirmed = reconcile_episode_cache(
                     latest, schedule, refreshed_at, self.zone, verified=verified
                 )
@@ -388,7 +537,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                         if latest.has_successful_value
                         else refreshed_at.isoformat()
                     ),
-                    delivered_events=tuple(delivered)[-MAX_EVENT_KEYS:],
+                    delivered_events=_limit_delivery_history(tuple(delivered)),
                     episode_today_fired_key=(
                         latest.episode_today_fired_key
                         if latest.episode_today_fired_key == today_key
@@ -432,6 +581,15 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                             {
                                 "tvmaze_show_id": show.tvmaze_id,
                                 "show_name": show.canonical_name,
+                                "episode_count": len(additions),
+                                "episode_preview": [
+                                    {
+                                        "episode_id": episode["episode_id"],
+                                        "episode_code": episode["episode_code"],
+                                        "air_date": episode["air_date"],
+                                    }
+                                    for episode in additions[:3]
+                                ],
                                 "episodes": additions,
                             },
                             refreshed_at,
@@ -482,7 +640,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         # days_until is derived from the local date even without an API refresh.
         self.async_update_listeners()
         if changed:
-            self.hass.async_create_task(self._async_save())
+            self._queue_save()
 
     def _fire_episode_today_if_due(self, show: ConfiguredShow) -> bool:
         """Fire for each scheduled episode on the current HA-local date."""
@@ -560,14 +718,52 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             changed = self._fire_due_reminders(show, deadline, fired_at)
             if airing is not None and airing <= fired_at:
                 changed |= self._catch_up_episode_airing_if_due(show, fired_at)
-                self.async_update_listeners()
+            self._queue_update()
             self._schedule_airing_event(show, fired_at)
             if changed:
-                self.hass.async_create_task(self._async_save())
+                self._queue_save()
 
         self._airing_listeners[show.tvmaze_id] = async_track_point_in_time(
             self.hass, _handle_airing, deadline
         )
+
+    def next_reminder(self, show_id: int, now: datetime) -> dict[str, str | int | bool]:
+        """Explain the next automation event using the live timer's eligibility rules."""
+        state = self._states.get(show_id)
+        if not self._reminder_leads:
+            return {"status": "disabled"}
+        if state is None or not self._startup_events_ready:
+            return {"status": "unavailable"}
+        if state.unconfirmed_episode_ids:
+            return {"status": "unconfirmed"}
+        freshness = schedule_freshness(state, now, self.poll_interval, self.zone)
+        if freshness != "fresh":
+            return {"status": freshness}
+        deadline = min(
+            (item for item in self._reminder_deadlines(state, now) if item[0] > now),
+            key=lambda item: (item[0], item[1].episode_id),
+            default=None,
+        )
+        if deadline:
+            due, episode, lead, _ = deadline
+            expires = freshness_expires(state, now, self.poll_interval, self.zone)
+            return {
+                "status": "scheduled",
+                "at": due.isoformat(),
+                "episode_id": episode.episode_id,
+                "lead_minutes": lead,
+                "requires_refresh": expires is not None and due >= expires,
+            }
+        future = [
+            episode
+            for episode in actionable_episodes(state)
+            if local_date(episode, self.zone) and not has_aired(episode, now, self.zone)
+        ]
+        if not future:
+            return {"status": "not_scheduled"}
+        if not any(episode_stamp(episode) for episode in future):
+            return {"status": "date_only"}
+        return {"status": "leads_passed"}
 
     def _reminder_deadlines(
         self, state: LastKnownState, now: datetime
@@ -576,9 +772,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         if (
             not self._reminder_leads
             or not self._startup_events_ready
-            or self.update_interval is None
-            or schedule_freshness(state, now, self.update_interval, self.zone)
-            != "fresh"
+            or schedule_freshness(state, now, self.poll_interval, self.zone) != "fresh"
         ):
             return
         delivered = set(state.delivered_events)
@@ -596,17 +790,21 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
     ) -> bool:
         """Allow small timer delays while running, with no startup catch-up."""
         state = self._states[show.tvmaze_id]
-        changed = False
+        sent = []
         for due, episode, lead, key in self._reminder_deadlines(state, now):
             if max(deadline, now - REMINDER_TIMER_GRACE) <= due <= now:
                 self.hass.bus.async_fire(
                     EVENT_EPISODE_REMINDER,
                     {**_episode_event_data(show, state, episode), "lead_minutes": lead},
                 )
-                state = _with_delivered_event(state, key)
-                changed = True
-        self._states[show.tvmaze_id] = state
-        return changed
+                sent.append(key)
+        if not sent:
+            return False
+        self._states[show.tvmaze_id] = replace(
+            state,
+            delivered_events=_limit_delivery_history((*state.delivered_events, *sent)),
+        )
+        return True
 
     def _emit_episode_event(
         self,
@@ -646,7 +844,12 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 )
             ):
                 self._publish_occurrence(EPISODE_STARTS_AIRING, data, stamp)
-        current = _with_delivered_event(current, delivery_key)
+        current = replace(
+            current,
+            delivered_events=_limit_delivery_history(
+                (*current.delivered_events, delivery_key)
+            ),
+        )
         if (
             current.episode is not None
             and current.episode.episode_id == episode.episode_id
@@ -690,11 +893,44 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 await self._async_save()
                 break
 
+    @callback
+    def _queue_update(self) -> None:
+        """Batch UI invalidation while delivering every individual event."""
+        if not self._update_queued:
+            self._update_queued = True
+            self.hass.loop.call_soon(self._publish_boundaries)
+
+    @callback
+    def _publish_boundaries(self) -> None:
+        self._update_queued = False
+        if not self._closed:
+            self.async_update_listeners()
+
+    @callback
+    def _queue_save(self) -> None:
+        """Combine same-turn changes and retain edits made during a write."""
+        if self._closed or not self._storage_writes_enabled:
+            return
+        self._save_requested = True
+        if not self._saving:
+            self._saving = True
+            self.hass.async_create_task(self._drain_saves())
+
+    async def _drain_saves(self) -> None:
+        try:
+            await asyncio.sleep(0)
+            while self._save_requested and not self._closed:
+                self._save_requested = False
+                await self._async_save()
+        finally:
+            self._saving = False
+
     async def async_shutdown(self) -> None:
         """Cancel integration-owned time listeners."""
         if self._closed:
             return
         self._closed = True
+        self._schedule_maintenance()
         await super().async_shutdown()
         for task in self._show_refresh_tasks:
             task.cancel()
@@ -718,20 +954,35 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         """Atomically save current states when the persistent cache is trusted."""
         if not self._storage_writes_enabled:
             return
-        try:
-            async with self._save_lock:
-                if self._closed and not flush:
-                    return
+        async with self._save_lock:
+            if self._closed and not flush:
+                return
+            # States are immutable. Compare this exact snapshot with later
+            # in-memory values even if a reminder fires during storage I/O.
+            snapshot = self._states.copy()
+            if (
+                not flush
+                and self._storage_status == "saved"
+                and snapshot == self._persisted
+            ):
+                return
+            try:
                 await self._store.async_save(
                     {
                         "shows": {
-                            str(key): value.as_dict()
-                            for key, value in self._states.items()
+                            str(key): value.as_dict() for key, value in snapshot.items()
                         }
                     }
                 )
-        except Exception as err:  # Storage backends can raise implementation errors.
-            _LOGGER.error("Unable to persist TV Show Monitor state: %s", err)
+            except Exception as err:
+                self._storage_status = "write_failed"
+                async_storage_issue(self.hass, self._entry_id, failed=True)
+                _LOGGER.error("Unable to persist TV Show Monitor state: %s", err)
+            else:
+                self._persisted = snapshot
+                self._last_save = utc_now_iso()
+                self._storage_status = "saved"
+                async_storage_issue(self.hass, self._entry_id, failed=False)
 
 
 def _should_skip_ended_refresh(
@@ -742,6 +993,7 @@ def _should_skip_ended_refresh(
         state.show_status != "Ended"
         or state.episode is not None
         or state.episodes_error
+        or state.last_attempt_successful is False
         or has_upcoming_episodes(state, now, zone)
     ):
         return False
@@ -774,7 +1026,7 @@ def _schedule_change_type(
         if _is_routine_episode_progression(old, new, now, zone):
             return None
         return "next_episode_changed"
-    if old.air_date != new.air_date or old.air_stamp != new.air_stamp:
+    if old.air_date != new.air_date or episode_stamp(old) != episode_stamp(new):
         return "rescheduled"
     return None
 
@@ -791,9 +1043,10 @@ def _is_routine_episode_progression(
             return False
         return (new.season, new.number) > (old.season, old.number)
 
-    old_sort = old.air_stamp or old.air_date
-    new_sort = new.air_stamp or new.air_date
-    return new_sort > old_sort
+    old_stamp, new_stamp = episode_stamp(old), episode_stamp(new)
+    if old_stamp is not None and new_stamp is not None:
+        return new_stamp > old_stamp
+    return new.air_date > old.air_date
 
 
 def _episode_today_key(episode: EpisodeInfo | None, local_time_zone: str) -> str | None:
@@ -808,15 +1061,45 @@ def _episode_local_air_date(episode: EpisodeInfo, local_time_zone: str) -> str:
 
 
 def _episode_airing_key(episode: EpisodeInfo | None) -> str | None:
-    if episode is None or episode_stamp(episode) is None:
+    if episode is None or (stamp := episode_stamp(episode)) is None:
         return None
-    return f"{episode.episode_id}:{episode.air_stamp}"
+    return f"{episode.episode_id}:{stamp.isoformat()}"
 
 
-def _with_delivered_event(state: LastKnownState, key: str) -> LastKnownState:
-    return replace(
-        state, delivered_events=(*state.delivered_events, key)[-MAX_EVENT_KEYS:]
+def _normalize_delivery_markers(state: LastKnownState) -> LastKnownState:
+    """Recognize pre-upgrade Z and offset markers during catch-up and retries."""
+
+    def normalize(key: str) -> str:
+        episode_id, _, raw = key.partition(":")
+        stamp = parse_stamp(raw)
+        return f"{episode_id}:{stamp.isoformat()}" if stamp is not None else key
+
+    prefix = f"{EVENT_EPISODE_AIRING}:"
+    delivered = tuple(
+        prefix + normalize(key.removeprefix(prefix)) if key.startswith(prefix) else key
+        for key in state.delivered_events
     )
+    legacy = state.episode_airing_fired_key
+    return replace(
+        state,
+        delivered_events=delivered,
+        episode_airing_fired_key=normalize(legacy) if legacy else None,
+    )
+
+
+def _limit_delivery_history(keys: tuple[str, ...]) -> tuple[str, ...]:
+    """Keep replay protection when a season has many reminder timings."""
+    if len(keys) <= MAX_EVENT_KEYS:
+        return keys
+    # Missed reminder deadlines are never replayed on startup. Reclaim old
+    # reminder slots before evicting events that Core may still catch up.
+    prefix = f"{EVENT_EPISODE_REMINDER}:"
+    reminders = [key for key in keys if key.startswith(prefix)]
+    limit = MAX_EVENT_KEYS - _CATCH_UP_RESERVE
+    if len(reminders) > limit:
+        expired = set(reminders[: len(reminders) - limit])
+        keys = tuple(key for key in keys if key not in expired)
+    return keys[-MAX_EVENT_KEYS:]
 
 
 def _episode_event_data(

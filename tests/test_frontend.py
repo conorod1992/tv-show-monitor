@@ -142,10 +142,10 @@ def _panel_source() -> str:
 def test_viewer_exposes_clear_timing_sections() -> None:
     panel = _panel_source()
 
-    assert 'this._section("Today", today)' in panel
-    assert 'this._section("Coming up", upcoming)' in panel
-    assert 'this._section("Recent", recent)' in panel
-    assert "<strong>Tomorrow</strong>" in panel
+    assert 'this._section(this._t("today"), today)' in panel
+    assert 'this._section(this._t("comingUp"), upcoming)' in panel
+    assert 'this._section(this._t("recent"), recent)' in panel
+    assert '<strong>${this._label("tomorrow")}</strong>' in panel
     assert "this._hass?.config?.time_zone" in panel
     assert 'hasEpisode ? this._friendlyAiring(airing, whenAttr) : ""' in panel
 
