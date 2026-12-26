@@ -114,6 +114,9 @@ async def test_setup_multiple_titles_only_prompts_for_ambiguous_one(hass):
             context={"source": config_entries.SOURCE_USER},
             data={CONF_SHOW_NAMES: "Severance\nThe Office"},
         )
+        assert result["type"] is FlowResultType.SHOW_PROGRESS
+        await hass.async_block_till_done()
+        result = await hass.config_entries.flow.async_configure(result["flow_id"])
         assert result["step_id"] == "review"
         assert result["description_placeholders"]["pending"] == "1"
         assert not hass.config_entries.async_entries(DOMAIN)

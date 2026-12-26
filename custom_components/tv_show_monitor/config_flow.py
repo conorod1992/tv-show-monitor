@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Any
@@ -70,6 +71,8 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         self._rows: list[_ImportRow] = []
         self._editing = 0
+        self._search_task: asyncio.Task[None] | None = None
+        self._search_count = 0
 
     @staticmethod
     def async_get_options_flow(config_entry: ConfigEntry) -> TVShowMonitorOptionsFlow:
@@ -89,28 +92,10 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
             if error:
                 errors["base"] = error
             else:
-                self._rows = []
-                searches: dict[str, tuple[list[ShowSearchCandidate], str | None]] = {}
-                offline = False
-                for title in names:
-                    key = title.casefold()
-                    if key not in searches:
-                        searches[key] = (
-                            ([], "cannot_connect")
-                            if offline
-                            else await _async_search_candidates(self.hass, title)
-                        )
-                    candidates, error = searches[key]
-                    if error == "cannot_connect":
-                        offline = True
-                    match = _automatic_candidate(title, candidates)
-                    if match and self._taken(match.tvmaze_id):
-                        error = "duplicate_resolved_show"
-                        match = None
-                    self._rows.append(_ImportRow(title, candidates, match, error))
-
-                if len(self._rows) > 1:
-                    return await self.async_step_review()
+                self._rows = [_ImportRow(title, [], None) for title in names]
+                if len(names) > 1:
+                    return self._start_import(self._rows)
+                await self._async_lookup(self._rows)
                 row = self._rows[0]
                 if row.error:
                     errors["base"] = row.error
@@ -125,6 +110,60 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
             description_placeholders=placeholders,
         )
+
+    def _start_import(self, rows: list[_ImportRow]) -> ConfigFlowResult:
+        """Give Core ownership of a cancellable task while paced searches run."""
+        self._search_count = len(rows)
+        self._search_task = self.hass.async_create_task(
+            self._async_lookup(rows, report_progress=True)
+        )
+        return self._show_search_progress()
+
+    async def async_step_search_titles(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Move to the unsaved review when all searches have finished."""
+        task = self._search_task
+        assert task is not None
+        if task.done():
+            task.result()
+            self._search_task = None
+            return self.async_show_progress_done(next_step_id="review")
+        return self._show_search_progress()
+
+    def _show_search_progress(self) -> ConfigFlowResult:
+        return self.async_show_progress(
+            step_id="search_titles",
+            progress_action="search_titles",
+            progress_task=self._search_task,
+            description_placeholders={"count": str(self._search_count)},
+        )
+
+    async def _async_lookup(
+        self, rows: list[_ImportRow], *, report_progress: bool = False
+    ) -> None:
+        """Search each title once per batch. Leave interrupted rows retryable."""
+        searches: dict[str, tuple[list[ShowSearchCandidate], str | None]] = {}
+        offline = False
+        for index, row in enumerate(rows):
+            key = row.title.casefold()
+            if key not in searches:
+                searches[key] = (
+                    ([], "cannot_connect")
+                    if offline
+                    else await _async_search_candidates(self.hass, row.title)
+                )
+            row.candidates, row.error = searches[key]
+            if row.error == "cannot_connect":
+                offline = True
+            row.match = _automatic_candidate(row.title, row.candidates)
+            if row.match and self._taken(
+                row.match.tvmaze_id, ignore=self._rows.index(row)
+            ):
+                row.error = "duplicate_resolved_show"
+                row.match = None
+            if report_progress:
+                self.async_update_progress((index + 1) / len(rows))
 
     def _taken(self, show_id: int, *, ignore: int | None = None) -> bool:
         return any(
@@ -157,13 +196,11 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
         pending = [i for i, row in enumerate(self._rows) if row.match is None]
         if user_input is not None:
             if user_input.get("retry_failed"):
-                for row in self._rows:
-                    if row.error != "cannot_connect":
-                        continue
-                    await self._async_correct(row, row.title)
-                    if row.error == "cannot_connect":
-                        break
-                return await self.async_step_review()
+                interrupted = [
+                    row for row in self._rows if row.error == "cannot_connect"
+                ]
+                if interrupted:
+                    return self._start_import(interrupted)
             if user_input.get("edit_row") or pending:
                 self._editing = int(user_input.get("edit_row") or str(pending[0]))
                 return await self.async_step_edit_import()
@@ -197,15 +234,6 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
             },
         )
 
-    async def _async_correct(self, row: _ImportRow, query: str) -> None:
-        """Resolve just one row without discarding other decisions."""
-        row.title = query
-        row.candidates, row.error = await _async_search_candidates(self.hass, query)
-        row.match = _automatic_candidate(query, row.candidates)
-        if row.match and self._taken(row.match.tvmaze_id, ignore=self._rows.index(row)):
-            row.match = None
-            row.error = "duplicate_resolved_show"
-
     async def async_step_edit_import(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -220,7 +248,8 @@ class TVShowMonitorConfigFlow(ConfigFlow, domain=DOMAIN):
             if not query:
                 error = "no_shows"
             elif query != row.title or not row.candidates:
-                await self._async_correct(row, query)
+                row.title = query
+                await self._async_lookup([row])
                 error = row.error
                 if row.match:
                     return await self.async_step_review()

@@ -49,6 +49,9 @@
     },
     "abort": {
       "already_configured": "TV Show Monitor is already configured. Edit its options to change the show list."
+    },
+    "progress": {
+      "search_titles": "Checking {count} titles with TVmaze. You can review the matches before saving."
     }
   },
   "options": {

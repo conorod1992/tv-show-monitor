@@ -1,9 +1,14 @@
 """Setup, edition review, and explicit consent for changes in identity."""
 
+import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.data_entry_flow import (
+    EVENT_DATA_ENTRY_FLOW_PROGRESS_UPDATE,
+    FlowResultType,
+)
 from homeassistant.helpers.data_entry_flow import FlowManagerIndexView
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -16,6 +21,43 @@ async def setup(hass, titles):
     return await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": "user"}, data={"show_names": "\n".join(titles)}
     )
+
+
+async def finish_search(hass, result):
+    assert result["type"] is FlowResultType.SHOW_PROGRESS
+    assert result["progress_action"] == "search_titles"
+    await hass.async_block_till_done()
+    return await hass.config_entries.flow.async_configure(result["flow_id"])
+
+
+async def test_aborting_during_import_stops_title_requests(hass):
+    pending = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def lookup(query):
+        if query == "First":
+            return [candidate(1, query)]
+        pending.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    updates = []
+    hass.bus.async_listen(
+        EVENT_DATA_ENTRY_FLOW_PROGRESS_UPDATE,
+        lambda event: updates.append(event.data["progress"]),
+    )
+    with patch.object(TVMazeClient, "async_search_shows", side_effect=lookup) as search:
+        result = await setup(hass, ["First", "Second", "Third"])
+        assert result["type"] is FlowResultType.SHOW_PROGRESS
+        await asyncio.wait_for(pending.wait(), 2)
+        hass.config_entries.flow.async_abort(result["flow_id"])
+        await asyncio.wait_for(cancelled.wait(), 2)
+        await hass.async_block_till_done()
+    assert updates == [1 / 3]
+    assert search.await_count == 2
+    assert not hass.config_entries.async_entries(DOMAIN)
 
 
 def configure(hass, shows):
@@ -48,7 +90,7 @@ async def test_bulk_review_preserves_editions_and_only_rechecks_edited_row(hass)
         ]
 
     with patch.object(TVMazeClient, "async_search_shows", side_effect=lookup) as search:
-        review = await setup(hass, titles)
+        review = await finish_search(hass, await setup(hass, titles))
         manager = hass.config_entries.flow
         assert review["step_id"] == "review"
         assert review["description_placeholders"]["pending"] == "3"
@@ -99,10 +141,12 @@ async def test_bulk_retry_omit_and_cancel_are_atomic(hass):
             [candidate(2, "B")],
         ],
     ) as search:
-        review = await setup(hass, ["A", "B", "B again"])
+        review = await finish_search(hass, await setup(hass, ["A", "B", "B again"]))
         flow_id = review["flow_id"]
         assert search.await_count == 2
-        review = await manager.async_configure(flow_id, {"retry_failed": True})
+        review = await finish_search(
+            hass, await manager.async_configure(flow_id, {"retry_failed": True})
+        )
         assert review["description_placeholders"]["pending"] == "1"
         assert search.await_count == 4
         form = await manager.async_configure(flow_id, {})
