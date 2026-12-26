@@ -18,6 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import ShowSearchCandidate, TVMazeClient, TVMazeError
 from .compat import vol
 from .const import (
+    CONF_CALENDARS,
     CONF_POLL_INTERVAL,
     CONF_REMINDER_LEADS,
     CONF_SHOW_NAMES,
@@ -30,6 +31,7 @@ from .const import (
     NAME,
     REMINDER_LEADS,
     ConfiguredShow,
+    retained_calendars,
 )
 from .management import affected_references
 from .pacing import request_pacer
@@ -295,7 +297,7 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
         current = _entry_shows(self.config_entry)
         menu_options = ["add_show"] if len(current) < MAX_SHOWS else []
         if current:
-            menu_options.extend(["remove_show", "change_match"])
+            menu_options.extend(["remove_show", "change_match", "calendars"])
         menu_options.extend(("poll_interval", "reminders"))
         return self.async_show_menu(
             step_id="init",
@@ -539,6 +541,44 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
             errors=errors,
         )
 
+    async def async_step_calendars(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Make schedule publication a deliberate, per-show decision."""
+        shows = _entry_shows(self.config_entry)
+        if not shows:
+            return await self.async_step_init()
+        if user_input is not None:
+            return self.async_create_entry(
+                data={
+                    **self.config_entry.options,
+                    CONF_CALENDARS: retained_calendars(user_input, shows),
+                }
+            )
+        return self.async_show_form(
+            step_id="calendars",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_CALENDARS,
+                        default=retained_calendars(self.config_entry.options, shows),
+                    ): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            multiple=True,
+                            options=[
+                                selector.SelectOptionDict(
+                                    value=str(show.tvmaze_id), label=show.label
+                                )
+                                for show in sorted(
+                                    shows, key=lambda show: show.label.casefold()
+                                )
+                            ],
+                        )
+                    ),
+                }
+            ),
+        )
+
     async def async_step_reminders(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
@@ -620,6 +660,7 @@ class TVShowMonitorOptionsFlow(OptionsFlow):
             data={
                 **self.config_entry.options,
                 CONF_SHOWS: [show.as_dict() for show in shows],
+                CONF_CALENDARS: retained_calendars(self.config_entry.options, shows),
                 CONF_POLL_INTERVAL: interval
                 if interval is not None
                 else _entry_poll_interval(self.config_entry),

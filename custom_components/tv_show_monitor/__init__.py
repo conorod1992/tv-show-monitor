@@ -23,6 +23,7 @@ from .const import (
     STORAGE_KEY_PREFIX,
     STORAGE_VERSION,
     ConfiguredShow,
+    calendar_ids,
 )
 from .coordinator import TVShowMonitorCoordinator
 from .frontend import async_register_frontend, async_unregister_frontend
@@ -170,6 +171,20 @@ async def _async_remove_obsolete_registry_entries(
     active_ids = {str(show.tvmaze_id) for show in shows}
     entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
+    calendars = {
+        f"{DOMAIN}_{show.tvmaze_id}_calendar"
+        for show in shows
+        if show.tvmaze_id in calendar_ids(entry.options)
+    }
+    # Drop opted-out calendars first so they cannot keep removed devices alive.
+    for calendar in er.async_entries_for_config_entry(entity_registry, entry.entry_id):
+        if (
+            calendar.platform == DOMAIN
+            and calendar.domain == "calendar"
+            and calendar.unique_id not in calendars
+        ):
+            entity_registry.async_remove(calendar.entity_id)
+
     for entity_entry in er.async_entries_for_config_entry(
         entity_registry, entry.entry_id
     ):

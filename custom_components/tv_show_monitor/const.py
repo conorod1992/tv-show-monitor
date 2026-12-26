@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from datetime import UTC, datetime
 from typing import Any
@@ -20,7 +21,8 @@ ENDED_RECHECK_DAYS = 30
 CONF_SHOWS = "shows"
 CONF_SHOW_NAMES = "show_names"
 CONF_POLL_INTERVAL = "poll_interval_hours"
-PLATFORMS = ["sensor", "event"]
+CONF_CALENDARS = "calendar_shows"
+PLATFORMS = ["sensor", "event", "calendar"]
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}.state"
 NO_NEXT_EPISODE = "No next episode found"
@@ -306,3 +308,24 @@ def _optional_int(value: Any) -> int | None:
 
 def _optional_str(value: Any) -> str | None:
     return str(value) if value is not None else None
+
+
+def calendar_ids(options: Mapping[str, Any]) -> set[int]:
+    """Fail closed for unknown or malformed selections."""
+    selected = options.get(CONF_CALENDARS)
+    if not isinstance(selected, list) or not all(
+        isinstance(value, str) and value.isdecimal() and len(value) <= 16
+        for value in selected
+    ):
+        return set()
+    return {
+        int(value) for value in selected if str(int(value)) == value and int(value) > 0
+    }
+
+
+def retained_calendars(
+    options: Mapping[str, Any], shows: tuple[ConfiguredShow, ...]
+) -> list[str]:
+    """Do not transfer calendar selection to a new TVmaze identity."""
+    selected = calendar_ids(options)
+    return [str(show.tvmaze_id) for show in shows if show.tvmaze_id in selected]

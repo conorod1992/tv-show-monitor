@@ -194,6 +194,7 @@ async def test_options_start_with_management_menu(hass, severance):
         "add_show",
         "remove_show",
         "change_match",
+        "calendars",
         "poll_interval",
         "reminders",
     ]

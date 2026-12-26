@@ -61,7 +61,8 @@
           "remove_show": "Remove show",
           "change_match": "Change TVmaze match",
           "poll_interval": "Polling interval",
-          "reminders": "Advance reminders"
+          "reminders": "Advance reminders",
+          "calendars": "Episode calendars"
         }
       },
       "add_show": {
@@ -129,6 +130,13 @@
         "data": {
           "confirm_device_change": "Replace the device and save the new match"
         }
+      },
+      "calendars": {
+        "title": "Episode calendars",
+        "description": "Create a separate read-only calendar for each selected show. Anyone who can read its calendar can see the episodes, even if they cannot read the show sensor. Review calendar access and dashboard sharing. New shows and replacement matches stay off. Clear all selections to turn calendars off.",
+        "data": {
+          "calendar_shows": "Shows to publish as calendars"
+        }
       }
     },
     "error": {
@@ -185,6 +193,11 @@
             }
           }
         }
+      }
+    },
+    "calendar": {
+      "episodes": {
+        "name": "Episodes"
       }
     }
   },

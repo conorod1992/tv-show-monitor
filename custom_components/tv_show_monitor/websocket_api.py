@@ -19,12 +19,14 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .api import ShowSearchCandidate, TVMazeClient, TVMazeError
 from .compat import vol
 from .const import (
+    CONF_CALENDARS,
     CONF_POLL_INTERVAL,
     CONF_SHOWS,
     DEFAULT_POLL_INTERVAL_HOURS,
     DOMAIN,
     MAX_SHOWS,
     ConfiguredShow,
+    retained_calendars,
 )
 from .management import affected_references, async_reload_options
 from .pacing import request_pacer
@@ -352,6 +354,7 @@ async def _async_replace_shows(
     """Persist a replacement show list and reload the entry."""
     options = dict(entry.options)
     options[CONF_SHOWS] = [show.as_dict() for show in shows]
+    options[CONF_CALENDARS] = retained_calendars(entry.options, shows)
     options[CONF_POLL_INTERVAL] = _entry_poll_interval(entry)
     return await async_reload_options(hass, entry, options)
 
