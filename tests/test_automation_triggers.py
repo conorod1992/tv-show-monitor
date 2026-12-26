@@ -11,6 +11,7 @@ from homeassistant.components.websocket_api.automation import (
     async_get_triggers_for_target,
 )
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import trigger
 from homeassistant.helpers.translation import async_get_translations
@@ -30,6 +31,7 @@ from custom_components.tv_show_monitor.const import (
     SHOW_STATUS_OPTIONS,
     ShowScheduleInfo,
 )
+from custom_components.tv_show_monitor.websocket_api import _async_replace_shows
 
 
 async def attach(hass, config, action):
@@ -269,3 +271,83 @@ async def test_schedule_automation_discovery_delivery_and_lifecycle(
         remove_named()
         remove_generic()
         remove_filtered()
+
+
+async def test_rematch_device_filter(hass, freezer, severance):
+    freezer.move_to(datetime(2026, 10, 12, 19, tzinfo=UTC))
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SHOWS: [severance.as_dict()]})
+    entry.add_to_hass(hass)
+    client = AsyncMock()
+    state = ShowScheduleInfo("Running", None, None, episode_list=())
+    client.async_get_show_schedule.return_value = state
+    assert await async_setup_component(hass, "labs", {})
+    if "automation.new_triggers_conditions" in hass.data[LABS_DATA].preview_features:
+        await async_update_preview_feature(
+            hass, "automation", "new_triggers_conditions", True
+        )
+    assert await async_setup_component(hass, "automation", {})
+    old_fired = []
+    all_fired = []
+
+    async def filtered(variables, _context=None):
+        old_fired.append(variables["trigger"]["tvmaze_show_id"])
+
+    async def all_shows(variables, _context=None):
+        all_fired.append(variables["trigger"]["tvmaze_show_id"])
+
+    with patch(
+        "custom_components.tv_show_monitor.RateLimitedTVMazeClient", return_value=client
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        reg = dr.async_get(hass)
+        before = lookup_device(hass, (DOMAIN, "216"), entry.entry_id)
+        off1 = await attach(
+            hass,
+            [
+                {
+                    "trigger": f"{DOMAIN}.show_status_changed",
+                    "options": {"shows": [before.id]},
+                }
+            ],
+            filtered,
+        )
+        off2 = await attach(
+            hass, [{"trigger": f"{DOMAIN}.show_status_changed"}], all_shows
+        )
+        client.async_get_show_schedule.return_value = replace(
+            state, show_status="To Be Determined"
+        )
+        await entry.runtime_data.coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert old_fired == [216] and all_fired == [216]
+        assert await _async_replace_shows(
+            hass, entry, (replace(severance, tvmaze_id=217),)
+        )
+        await hass.async_block_till_done()
+        after = lookup_device(hass, (DOMAIN, "217"), entry.entry_id)
+        client.async_get_show_schedule.return_value = replace(
+            state, show_status="Ended"
+        )
+        await entry.runtime_data.coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert before.id != after.id and reg.async_get(before.id) is None
+        assert old_fired == [216] and all_fired == [216, 217]
+        off1()
+        off3 = await attach(
+            hass,
+            [
+                {
+                    "trigger": f"{DOMAIN}.show_status_changed",
+                    "options": {"shows": [after.id]},
+                }
+            ],
+            filtered,
+        )
+        client.async_get_show_schedule.return_value = state
+        await entry.runtime_data.coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert old_fired == [216, 217] and all_fired == [216, 217, 217]
+        off3()
+        off2()
+        assert await hass.config_entries.async_unload(entry.entry_id)

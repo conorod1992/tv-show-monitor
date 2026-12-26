@@ -7,6 +7,30 @@ blueprint:
     an absolute timestamp from TVmaze.
   domain: automation
   input:
+    queue_capacity:
+      name: Maximum queued runs
+      description: >-
+        Includes the running action. Allow for several episodes per show.
+        Home Assistant logs a warning and discards new runs when this limit is reached.
+      default: 250
+      selector:
+        number:
+          min: 1
+          max: 6400
+          step: 1
+          mode: box
+    show_id:
+      name: TVmaze show ID (optional)
+      description: >-
+        Select one edition by ID. Leave at zero for any ID.
+        If you also specify a name, both filters must match.
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 2147483647
+          step: 1
+          mode: box
     notify_entity:
       name: Notify entity
       description: A notification destination exposed as a notify entity.
@@ -22,16 +46,17 @@ blueprint:
           options:
             - label: Episode airs today
               value: tv_show_monitor_episode_today
-            - label: Episode is airing now
+            - label: Episode starts airing (includes recovery)
               value: tv_show_monitor_episode_airing
     show_filter:
       name: Show name (optional)
-      description: Leave blank for all followed shows; otherwise enter the exact show name.
+      description: Enter the exact show name or leave blank for any name.
       default: ""
       selector:
         text: {}
 
 variables:
+  selected_id: !input show_id
   selected_show: !input show_filter
 
 triggers:
@@ -41,9 +66,11 @@ triggers:
 conditions:
   - condition: template
     value_template: >-
-      {{ not (selected_show | trim) or
-         (trigger.event.data.show_name | default('', true) | lower) ==
-         (selected_show | trim | lower) }}
+      {{ (selected_id | int == 0 or
+          trigger.event.data.tvmaze_show_id == (selected_id | int))
+         and (not (selected_show | trim) or
+          (trigger.event.data.show_name | default('', true) | lower) ==
+          (selected_show | trim | lower)) }}
 
 actions:
   - action: notify.send_message
@@ -60,8 +87,9 @@ actions:
         {% if trigger.event.event_type == 'tv_show_monitor_episode_today' %}
         airs today.
         {% else %}
-        is airing now.
+        had a scheduled start of
+        {{ as_local(as_datetime(trigger.event.data.air_stamp)).strftime('%H:%M on %d %b %Y') }}.
         {% endif %}
 
 mode: queued
-max: 25
+max: !input queue_capacity
