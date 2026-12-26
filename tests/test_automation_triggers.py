@@ -219,6 +219,10 @@ async def test_schedule_automation_discovery_delivery_and_lifecycle(
         assert [row["event_type"] for row in named] == ["new_episodes_scheduled"]
         assert [ep["episode_id"] for ep in named[0]["episodes"]] == [300, 301]
         assert named[0]["episode_count"] == 2
+        assert generic[0]["episode_preview"] == [
+            {key: ep[key] for key in ("episode_id", "episode_code", "air_date")}
+            for ep in named[0]["episodes"]
+        ]
         assert generic[0]["episodes"] == named[0]["episodes"]
         await tick(start + timedelta(hours=1))
         assert len(named) == 1
