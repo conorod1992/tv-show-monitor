@@ -18,7 +18,6 @@ from homeassistant.helpers.event import (
     async_track_point_in_time,
     async_track_time_change,
 )
-from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
@@ -46,8 +45,14 @@ from .const import (
     EpisodeInfo,
     LastKnownState,
     ShowUpdateResult,
+    utc_now_iso,
 )
-from .repairs import async_create_missing_show_issue, async_delete_missing_show_issue
+from .persistence import ScheduleStore, restore_state
+from .repairs import (
+    async_create_missing_show_issue,
+    async_delete_missing_show_issue,
+    async_storage_issue,
+)
 from .schedule import (
     actionable_episodes,
     confirmed_date_only_progression,
@@ -104,10 +109,20 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         self._entry = config_entry
         self._skip_initial_unchanged = skip_initial_unchanged
         self._states: dict[int, LastKnownState] = {}
-        self._store: Store[dict[str, object]] = Store(
-            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{config_entry.entry_id}"
+        self._store = ScheduleStore(
+            hass,
+            STORAGE_VERSION,
+            f"{STORAGE_KEY_PREFIX}.{config_entry.entry_id}",
+            atomic_writes=True,
         )
         self._storage_writes_enabled = True
+        self._persisted: dict[int, LastKnownState] = {}
+        self._storage_status = "not_loaded"
+        self._last_load: str | None = None
+        self._last_save: str | None = None
+        self._save_requested = False
+        self._saving = False
+        self._update_queued = False
         self._save_lock = asyncio.Lock()
         self._refresh_lock = asyncio.Lock()
         self._show_refresh_tasks: set[asyncio.Task[None]] = set()
@@ -139,39 +154,72 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 EVENT_HOMEASSISTANT_STARTED, self._handle_homeassistant_started
             )
         try:
-            stored = await self._store.async_load() or {}
-        except Exception as err:  # Storage backends can raise implementation errors.
-            self._storage_writes_enabled = False
-            _LOGGER.error(
-                "Unable to load TV Show Monitor persistent state; persistent writes "
-                "are disabled until the integration is reloaded: %s",
-                err,
-            )
+            stored = await self._store.async_load()
+        except Exception as err:
+            self._block_writes("read_failed")
+            _LOGGER.error("Unable to load TV Show Monitor cache: %s", err)
             self._ensure_day_listener()
             return
 
-        raw_states = stored.get("shows", {})
-        if isinstance(raw_states, dict):
-            for show in self.shows:
-                raw = raw_states.get(str(show.tvmaze_id))
-                if isinstance(raw, dict):
-                    try:
-                        state = _normalize_delivery_markers(
-                            LastKnownState.from_dict(raw)
-                        )
-                    except KeyError, TypeError, ValueError:
-                        _LOGGER.warning(
-                            "Ignoring invalid persisted state for TVmaze show ID %s",
-                            show.tvmaze_id,
-                        )
-                    else:
-                        self._states[show.tvmaze_id] = state
-                        if state.consecutive_not_found >= MISSING_SHOW_404_THRESHOLD:
-                            async_create_missing_show_issue(
-                                self.hass, self._entry_id, show
-                            )
+        if stored is None or stored == {}:
+            stored = {"shows": {}}
+        raw_states = stored.get("shows") if isinstance(stored, dict) else None
+        if not isinstance(raw_states, dict):
+            self._block_writes("invalid_cache")
+            self._ensure_day_listener()
+            return
+        configured = {show.tvmaze_id: show for show in self.shows}
+        for key, raw in raw_states.items():
+            try:
+                if (
+                    not isinstance(key, str)
+                    or not key.isdecimal()
+                    or not isinstance(raw, dict)
+                ):
+                    raise ValueError("Invalid show record")
+                show_id = int(key)
+                if show_id <= 0 or str(show_id) != key:
+                    raise ValueError("Invalid show key")
+                state = restore_state(raw)
+            except KeyError, TypeError, ValueError, OverflowError:
+                self._block_writes("invalid_cache")
+                continue
+            if (show := configured.get(show_id)) is None:
+                continue
+            self._persisted[show_id] = state
+            self._states[show_id] = _normalize_delivery_markers(state)
+            if state.consecutive_not_found >= MISSING_SHOW_404_THRESHOLD:
+                async_create_missing_show_issue(self.hass, self._entry_id, show)
         self._ensure_day_listener()
-        await self._async_save()
+        if self._storage_writes_enabled:
+            self._last_load = utc_now_iso()
+            self._storage_status = "loaded"
+            if len(raw_states) != len(self._states) or self._states != self._persisted:
+                await self._async_save()
+
+    def _block_writes(self, reason: str) -> None:
+        if self._storage_writes_enabled:
+            _LOGGER.error(
+                "Protecting the TV Show Monitor cache until reload (%s)", reason
+            )
+            self._storage_writes_enabled = False
+            self._storage_status = reason
+            async_storage_issue(self.hass, self._entry_id, failed=True)
+
+    def persistence_diagnostics(self) -> dict[str, object]:
+        """Describe only verified persistence, without raw errors or file paths."""
+        return {
+            "status": self._storage_status,
+            "writes_enabled": self._storage_writes_enabled,
+            "last_successful_load": self._last_load,
+            "last_successful_save": self._last_save,
+            "current_snapshot_saved": self._storage_status in {"loaded", "saved"}
+            and self._states == self._persisted,
+        }
+
+    def persisted_state(self, show_id: int) -> LastKnownState | None:
+        """Return the last state read or written successfully."""
+        return self._persisted.get(show_id)
 
     @callback
     def _handle_homeassistant_started(self, _event: object) -> None:
@@ -186,7 +234,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         for show in self.shows:
             changed |= self._check_episode_events(show)
         if changed:
-            self.hass.async_create_task(self._async_save())
+            self._queue_save()
 
     async def _async_update_data(self) -> dict[int, ShowUpdateResult]:
         """Run an initial or explicit refresh through Core's usual coordinator."""
@@ -578,7 +626,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         # days_until is derived from the local date even without an API refresh.
         self.async_update_listeners()
         if changed:
-            self.hass.async_create_task(self._async_save())
+            self._queue_save()
 
     def _fire_episode_today_if_due(self, show: ConfiguredShow) -> bool:
         """Fire for each scheduled episode on the current HA-local date."""
@@ -656,10 +704,10 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             changed = self._fire_due_reminders(show, deadline, fired_at)
             if airing is not None and airing <= fired_at:
                 changed |= self._catch_up_episode_airing_if_due(show, fired_at)
-                self.async_update_listeners()
+            self._queue_update()
             self._schedule_airing_event(show, fired_at)
             if changed:
-                self.hass.async_create_task(self._async_save())
+                self._queue_save()
 
         self._airing_listeners[show.tvmaze_id] = async_track_point_in_time(
             self.hass, _handle_airing, deadline
@@ -784,6 +832,38 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
                 await self._async_save()
                 break
 
+    @callback
+    def _queue_update(self) -> None:
+        """Batch UI invalidation while delivering every individual event."""
+        if not self._update_queued:
+            self._update_queued = True
+            self.hass.loop.call_soon(self._publish_boundaries)
+
+    @callback
+    def _publish_boundaries(self) -> None:
+        self._update_queued = False
+        if not self._closed:
+            self.async_update_listeners()
+
+    @callback
+    def _queue_save(self) -> None:
+        """Combine same-turn changes and retain edits made during a write."""
+        if self._closed or not self._storage_writes_enabled:
+            return
+        self._save_requested = True
+        if not self._saving:
+            self._saving = True
+            self.hass.async_create_task(self._drain_saves())
+
+    async def _drain_saves(self) -> None:
+        try:
+            await asyncio.sleep(0)
+            while self._save_requested and not self._closed:
+                self._save_requested = False
+                await self._async_save()
+        finally:
+            self._saving = False
+
     async def async_shutdown(self) -> None:
         """Cancel integration-owned time listeners."""
         if self._closed:
@@ -813,20 +893,35 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         """Atomically save current states when the persistent cache is trusted."""
         if not self._storage_writes_enabled:
             return
-        try:
-            async with self._save_lock:
-                if self._closed and not flush:
-                    return
+        async with self._save_lock:
+            if self._closed and not flush:
+                return
+            # States are immutable. Compare this exact snapshot with later
+            # in-memory values even if a reminder fires during storage I/O.
+            snapshot = self._states.copy()
+            if (
+                not flush
+                and self._storage_status == "saved"
+                and snapshot == self._persisted
+            ):
+                return
+            try:
                 await self._store.async_save(
                     {
                         "shows": {
-                            str(key): value.as_dict()
-                            for key, value in self._states.items()
+                            str(key): value.as_dict() for key, value in snapshot.items()
                         }
                     }
                 )
-        except Exception as err:  # Storage backends can raise implementation errors.
-            _LOGGER.error("Unable to persist TV Show Monitor state: %s", err)
+            except Exception as err:
+                self._storage_status = "write_failed"
+                async_storage_issue(self.hass, self._entry_id, failed=True)
+                _LOGGER.error("Unable to persist TV Show Monitor state: %s", err)
+            else:
+                self._persisted = snapshot
+                self._last_save = utc_now_iso()
+                self._storage_status = "saved"
+                async_storage_issue(self.hass, self._entry_id, failed=False)
 
 
 def _should_skip_ended_refresh(

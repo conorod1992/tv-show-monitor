@@ -43,3 +43,21 @@ def async_delete_missing_show_issue(
         DOMAIN,
         missing_show_issue_id(entry_id, tvmaze_id),
     )
+
+
+@callback
+def async_storage_issue(hass: HomeAssistant, entry_id: str, *, failed: bool) -> None:
+    """Warn that restart recovery is impaired until the cache is healthy."""
+    issue_id = f"storage_unavailable_{entry_id}"
+    if failed:
+        ir.async_create_issue(
+            hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="storage_unavailable",
+        )
+    else:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)

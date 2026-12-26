@@ -30,7 +30,7 @@ from .management import async_reload_options, management_reload_key
 from .pacing import request_pacer
 from .query import SERVICE_QUERY, async_register_query_action
 from .rate_limited_api import RateLimitedTVMazeClient
-from .repairs import async_delete_missing_show_issue
+from .repairs import async_delete_missing_show_issue, async_storage_issue
 from .schedule_websocket import async_schedule_changed
 from .websocket_api import async_register_websocket_api
 
@@ -134,6 +134,7 @@ async def async_remove_entry(
 ) -> None:
     """Remove persistent state and repair issues owned by a deleted entry."""
     async_unregister_frontend(hass)
+    async_storage_issue(hass, entry.entry_id, failed=False)
 
     store: Store[dict[str, object]] = Store(
         hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}.{entry.entry_id}"
