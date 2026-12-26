@@ -15,15 +15,18 @@ from pytest_homeassistant_custom_component.common import (
 from custom_components.tv_show_monitor.api import TVMazeError
 from custom_components.tv_show_monitor.const import (
     AGGREGATE_ID_PREFIX,
+    CONF_POLL_INTERVAL,
     CONF_REMINDER_LEADS,
     CONF_SHOWS,
     DOMAIN,
     EVENT_EPISODE_AIRING,
+    EVENT_EPISODE_REMINDER,
     EVENT_SCHEDULE_CHANGED,
     ShowScheduleInfo,
 )
 from custom_components.tv_show_monitor.query import SERVICE_QUERY, show_entity_id
 from custom_components.tv_show_monitor.rate_limited_api import RateLimitedTVMazeClient
+from custom_components.tv_show_monitor.websocket_api import _async_replace_shows
 from tests.test_api import FakeResponse, FakeSession
 
 T = datetime(2026, 10, 12, 19, tzinfo=UTC)
@@ -220,3 +223,73 @@ async def test_legacy_offset_keys_survive_reload(hass, freezer, monitor, episode
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     assert len(airings) == 1
+
+
+@pytest.mark.parametrize("edit", [False, True, "manual refresh"])
+async def test_reminder_after_management_edit(
+    hass, freezer, monitor, episode, severance, edit
+):
+    entry, fetch = monitor
+    stamp = T + timedelta(hours=27)
+    release = replace(
+        episode,
+        air_date=stamp.date().isoformat(),
+        air_time="22:00",
+        air_stamp=stamp.isoformat(),
+    )
+    fetch.side_effect = lambda sid: (
+        ShowScheduleInfo("Running", release, None, episode_list=(release,))
+        if sid == 216
+        else ShowScheduleInfo("Running", None, None, episode_list=())
+    )
+    reminders = async_capture_events(hass, EVENT_EPISODE_REMINDER)
+    airings = async_capture_events(hass, EVENT_EPISODE_AIRING)
+    await start(hass, entry)
+    await tick(hass, freezer, 23)
+    if edit:
+        new = replace(severance, tvmaze_id=217, canonical_name="Another Show")
+        assert await _async_replace_shows(hass, entry, (severance, new))
+        await hass.async_block_till_done()
+    await tick(hass, freezer, 24.05)
+    if edit == "manual refresh":
+        await entry.runtime_data.coordinator.async_request_refresh()
+        await hass.async_block_till_done()
+    await tick(hass, freezer, 26.5)
+    before = await query(hass, "next", show_id=216)
+    stale_counter = aggregate(hass, entry, "shows_stale")
+    await tick(hass, freezer, 27)
+    assert len(airings) == 1
+    assert len(reminders) == 1
+    assert before["coverage"]["fresh"] == 1
+    assert stale_counter == "0"
+    if edit is True:
+        # Keep the older show's deadline without polling the new one twice.
+        assert [c.args[0] for c in fetch.await_args_list] == [216, 217, 216]
+
+
+@pytest.mark.parametrize("poll_days", [1, 7, 29, 31])
+async def test_ended_recheck_uses_its_own_clock(hass, freezer, monitor, poll_days):
+    entry, fetch = monitor
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_POLL_INTERVAL: poll_days * 24}
+    )
+    fetch.return_value = ShowScheduleInfo("Ended", None, None, episode_list=())
+    await start(hass, entry)
+    await tick(hass, freezer, 29 * 24 + 1)
+    assert fetch.await_count == 1
+    await tick(hass, freezer, 30 * 24)
+    assert fetch.await_count == 2
+    assert aggregate(hass, entry, "shows_stale") == "0"
+
+
+async def test_stale_boundary_fires_when_periodic_polling_disabled(
+    hass, freezer, monitor
+):
+    entry, fetch = monitor
+    hass.config_entries.async_update_entry(entry, pref_disable_polling=True)
+    await start(hass, entry)
+    await tick(hass, freezer, 24.5)
+    assert aggregate(hass, entry, "shows_stale") == "0"
+    await tick(hass, freezer, 25.1)
+    assert aggregate(hass, entry, "shows_stale") == "1"
+    assert fetch.await_count == 1

@@ -130,8 +130,11 @@ async def test_status_change_emits_event(hass, severance):
     events = []
     hass.bus.async_listen(EVENT_STATUS_CHANGED, events.append)
 
-    await coordinator._async_update_data()
-    await hass.async_block_till_done()
+    try:
+        await coordinator._async_update_data()
+        await hass.async_block_till_done()
+    finally:
+        await coordinator.async_shutdown()
 
     assert len(events) == 1
     assert events[0].data == {

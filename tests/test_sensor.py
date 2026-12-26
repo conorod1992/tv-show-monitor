@@ -20,7 +20,7 @@ def make_sensor(severance, state):
     coordinator = MagicMock()
     coordinator.data = {216: ShowUpdateResult(severance, state)}
     coordinator.async_add_listener.return_value = lambda: None
-    coordinator.update_interval = timedelta(hours=48)
+    coordinator.poll_interval = timedelta(hours=48)
     return TVShowNextEpisodeSensor(coordinator, severance)
 
 

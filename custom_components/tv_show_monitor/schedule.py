@@ -215,11 +215,36 @@ def episode_list_error(schedule: ShowScheduleInfo) -> str | None:
     return None
 
 
+def refresh_period(
+    state: LastKnownState, now: datetime, poll_interval: timedelta, zone: ZoneInfo
+) -> timedelta:
+    """Recheck dormant series independently of the active series' cadence."""
+    if (
+        state.show_status == "Ended"
+        and state.episode is None
+        and not state.episodes_error
+        and state.last_attempt_successful is not False
+        and not has_upcoming_episodes(state, now, zone)
+    ):
+        return timedelta(days=ENDED_RECHECK_DAYS)
+    return poll_interval
+
+
+def freshness_expires(
+    state: LastKnownState, now: datetime, poll_interval: timedelta, zone: ZoneInfo
+) -> datetime | None:
+    """The instant a previously verified schedule becomes outdated."""
+    if (verified := parse_stamp(state.episodes_verified_at)) is None:
+        return None
+    return (
+        verified + refresh_period(state, now, poll_interval, zone) + timedelta(hours=1)
+    )
+
+
 def schedule_freshness(
     state: LastKnownState, now: datetime, poll_interval: timedelta, zone: ZoneInfo
 ) -> str:
     """Classify failed, outdated, unverified and verified data consistently."""
-    verified = parse_stamp(state.episodes_verified_at)
     if state.consecutive_not_found >= MISSING_SHOW_404_THRESHOLD:
         return "unavailable"
     if (
@@ -228,16 +253,10 @@ def schedule_freshness(
         or state.unconfirmed_episode_ids
     ):
         return "stale" if state.has_successful_value else "unavailable"
-    if verified is None:
+    expires = freshness_expires(state, now, poll_interval, zone)
+    if expires is None:
         return "unverified"
-    interval = (
-        max(poll_interval, timedelta(days=ENDED_RECHECK_DAYS))
-        if state.show_status == "Ended"
-        and state.episode is None
-        and not has_upcoming_episodes(state, now, zone)
-        else poll_interval
-    )
-    return "stale" if now - verified > interval + timedelta(hours=1) else "fresh"
+    return "stale" if now >= expires else "fresh"
 
 
 def has_upcoming_episodes(state: LastKnownState, now: datetime, zone: ZoneInfo) -> bool:

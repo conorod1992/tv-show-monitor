@@ -158,7 +158,7 @@ def _show_payload(
 ) -> dict[str, Any]:
     show, state = result.show, result.state
     zone = coordinator.zone
-    interval = coordinator.update_interval or timedelta(hours=24)
+    interval = coordinator.poll_interval
     freshness = schedule_freshness(state, now, interval, zone)
     oldest = now.astimezone(zone).date() - timedelta(days=RECENT_DAYS - 1)
     episodes = []

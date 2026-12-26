@@ -53,11 +53,13 @@ from .schedule import (
     confirmed_date_only_progression,
     episode_list_error,
     episode_stamp,
+    freshness_expires,
     has_aired,
     has_upcoming_episodes,
     local_date,
     parse_stamp,
     reconcile_episode_cache,
+    refresh_period,
     schedule_freshness,
     summarize,
 )
@@ -88,9 +90,14 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             _LOGGER,
             config_entry=config_entry,
             name=DOMAIN,
-            update_interval=timedelta(hours=poll_interval_hours),
+            # One deadline per library, derived from persisted per-show attempts.
+            # A new coordinator must not restart the clock for unchanged shows.
+            update_interval=None,
             always_update=False,
         )
+        self.poll_interval = timedelta(hours=poll_interval_hours)
+        self._cancel_poll: Callable[[], None] | None = None
+        self._cancel_freshness: Callable[[], None] | None = None
         self.client = client
         self.shows = shows
         self._entry_id = config_entry.entry_id
@@ -182,15 +189,22 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             self.hass.async_create_task(self._async_save())
 
     async def _async_update_data(self) -> dict[int, ShowUpdateResult]:
-        """Refresh due shows, preserving last-good state on errors."""
+        """Run an initial or explicit refresh through Core's usual coordinator."""
         async with self._refresh_lock:
-            if not self._closed:
-                await self._async_refresh_due_shows()
+            return await self._refresh(scheduled=False)
+
+    async def _refresh(self, *, scheduled: bool) -> dict[int, ShowUpdateResult]:
+        """Serialize manual refresh, polling and shutdown around the same cache."""
+        if not self._closed:
+            try:
+                await self._async_refresh_due_shows(scheduled=scheduled)
                 if not self._initial_schedule_ready and not self._closed:
                     self._initial_schedule_ready = True
                     for show in self.shows:
                         self._check_episode_events(show)
                 await self._async_save()
+            finally:
+                self._schedule_maintenance()
         return {
             show.tvmaze_id: ShowUpdateResult(
                 show, self._states.get(show.tvmaze_id, LastKnownState())
@@ -198,7 +212,69 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             for show in self.shows
         }
 
-    async def _async_refresh_due_shows(self) -> None:
+    def _next_poll(self, state: LastKnownState, now: datetime) -> datetime | None:
+        attempt = parse_stamp(state.last_update_attempt) or parse_stamp(
+            state.last_successful_update
+        )
+        if attempt is None:
+            return None
+        return attempt + refresh_period(state, now, self.poll_interval, self.zone)
+
+    @callback
+    def _schedule_maintenance(self) -> None:
+        """Wake at the first due show and independently at the next freshness boundary."""
+        if self._cancel_poll:
+            self._cancel_poll()
+            self._cancel_poll = None
+        if self._cancel_freshness:
+            self._cancel_freshness()
+            self._cancel_freshness = None
+        if self._closed or not self._states:
+            return
+        now = datetime.now(UTC)
+        if self._entry.pref_disable_polling is not True:
+            due = min(
+                self._next_poll(state, now) or now for state in self._states.values()
+            )
+            # The floor protects against an overdue deadline after a long refresh.
+            self._cancel_poll = async_track_point_in_time(
+                self.hass, self._handle_poll, max(due, now + timedelta(seconds=1))
+            )
+        expires = min(
+            (
+                when
+                for state in self._states.values()
+                if (
+                    when := freshness_expires(state, now, self.poll_interval, self.zone)
+                )
+                is not None
+                and when > now
+            ),
+            default=None,
+        )
+        if expires is not None:
+            self._cancel_freshness = async_track_point_in_time(
+                self.hass, self._handle_freshness, expires
+            )
+
+    async def _handle_poll(self, _scheduled_at: datetime) -> None:
+        self._cancel_poll = None
+        async with self._refresh_lock:
+            if self._closed or self._entry.pref_disable_polling is True:
+                return
+            data = await self._refresh(scheduled=True)
+            if not self._closed:
+                self.async_set_updated_data(data)
+
+    @callback
+    def _handle_freshness(self, _scheduled_at: datetime) -> None:
+        self._cancel_freshness = None
+        if self._closed:
+            return
+        self.async_update_listeners()
+        self._schedule_maintenance()
+
+    async def _async_refresh_due_shows(self, *, scheduled: bool) -> None:
         """Track the per-show request tasks so unload can cancel the cycle."""
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         now = datetime.now(UTC)
@@ -208,8 +284,19 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             async with asyncio.TaskGroup() as group:
                 for show in self.shows:
                     state = self._states.get(show.tvmaze_id, LastKnownState())
-                    if _should_skip_ended_refresh(state, now, self.zone) or (
-                        skip_cached and state.has_successful_value
+                    due = self._next_poll(state, now)
+                    if scheduled:
+                        if due is not None and due > now:
+                            continue
+                    elif not self._initial_schedule_ready and (
+                        _should_skip_ended_refresh(state, now, self.zone)
+                        or (
+                            skip_cached
+                            and state.has_successful_value
+                            and state.last_attempt_successful is not False
+                            and not state.episodes_error
+                            and (due is None or due > now)
+                        )
                     ):
                         continue
                     task = group.create_task(
@@ -226,7 +313,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             self.data.values(),
             datetime.now(UTC),
             self.zone,
-            self.update_interval or timedelta(hours=24),
+            self.poll_interval,
         )
 
     @property
@@ -585,9 +672,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         if (
             not self._reminder_leads
             or not self._startup_events_ready
-            or self.update_interval is None
-            or schedule_freshness(state, now, self.update_interval, self.zone)
-            != "fresh"
+            or schedule_freshness(state, now, self.poll_interval, self.zone) != "fresh"
         ):
             return
         delivered = set(state.delivered_events)
@@ -704,6 +789,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         if self._closed:
             return
         self._closed = True
+        self._schedule_maintenance()
         await super().async_shutdown()
         for task in self._show_refresh_tasks:
             task.cancel()
@@ -751,6 +837,7 @@ def _should_skip_ended_refresh(
         state.show_status != "Ended"
         or state.episode is not None
         or state.episodes_error
+        or state.last_attempt_successful is False
         or has_upcoming_episodes(state, now, zone)
     ):
         return False

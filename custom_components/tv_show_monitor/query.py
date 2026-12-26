@@ -150,7 +150,7 @@ def _query(
     coverage = dict.fromkeys(("fresh", "stale", "unverified", "unavailable"), 0)
     ranked: list[tuple[tuple[date, datetime, int, int], dict[str, Any]]] = []
     truncated = False
-    poll_interval = coordinator.update_interval or timedelta(hours=24)
+    poll_interval = coordinator.poll_interval
     for show, state in ((result.show, result.state) for result in visible):
         freshness = schedule_freshness(state, now, poll_interval, zone)
         coverage[freshness] += 1
