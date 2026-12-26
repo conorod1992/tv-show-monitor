@@ -836,3 +836,115 @@ test("The narrow reader menu sends Home Assistant's navigation event", async (t)
   await page.locator("tv-show-monitor-panel").evaluate((element) => { element.narrow = true; });
   assert.equal(await menu.count(),1);
 });
+
+test("A viewer and two cards share one recovering subscription across a live rename", async (t) => {
+  const page = await open(t, "admin");
+  const viewer = page.locator("tv-show-monitor-panel");
+  await viewer.locator(".schedule-tile").first().waitFor();
+  await page.evaluate(() => {
+    window.retries = 0;
+    window.stopCount = 0;
+    window.hass = { ...window.hass, connection: { async subscribeMessage(receive) {
+      if (++window.retries === 1) throw Error("offline");
+      window.receive = receive;
+      receive(window.snapshot);
+      return () => { window.stopCount++; };
+    } } };
+    document.querySelector("tv-show-monitor-panel").hass = window.hass;
+    for (let i = 0; i < 2; i++) {
+      const card = document.createElement("tv-show-monitor-card");
+      card.setConfig({ show_ids: [216] });
+      document.querySelector("#dashboard").append(card);
+      card.hass = window.hass;
+    }
+  });
+  const cards = page.locator("tv-show-monitor-card");
+  await cards.last().locator(".episode").first().waitFor();
+  assert.equal(await page.evaluate(() => window.retries), 2);
+  await viewer.locator(".show-link").first().click();
+  await page.evaluate(() => {
+    const entity_id = "sensor.shared_rename";
+    window.hass.states = { [entity_id]: {state: "2026-10-12", attributes: {}} };
+    window.receive({ ...window.snapshot, shows: [{ ...window.snapshot.shows[0], entity_id }] });
+  });
+  await viewer.locator("#show-entity-info").click();
+  assert.equal(await page.evaluate(() => window.lastEntity), "sensor.shared_rename");
+  await page.keyboard.press("Escape");
+  for (const card of await cards.all()) {
+    await page.evaluate(() => { window.lastEntity = null; });
+    await card.locator(".episode").first().click();
+    assert.equal(await page.evaluate(() => window.lastEntity), "sensor.shared_rename");
+  }
+  await page.evaluate(() => {
+    window.hass.states = {};
+    window.receive({ ...window.snapshot, shows: [] });
+  });
+  assert.equal(await cards.locator(".episode").count(), 0);
+  assert.equal(await cards.getByText("No selected shows are available.").count(), 2);
+  await page.evaluate(() => {
+    document.querySelector("#viewer").replaceChildren();
+    document.querySelector("#dashboard").replaceChildren();
+  });
+  assert.deepEqual(await page.evaluate(() => [window.retries, window.stopCount]), [2, 1]);
+});
+
+test("Countdown boundaries, local midnight and date-only announcements", async (t) => {
+  const page = await open(t, "admin");
+  await page.locator(".schedule-tile").first().waitFor();
+  for (const locale of ["en-IE", "de", "ar"]) {
+    const minutes = [59, 60, 61, 119];
+    const actual = await page.evaluate(async ({ minutes, locale }) => {
+      const ui = await import("/schedule-client.js");
+      const now = new Date();
+      return minutes.map((value) => ui.countdown({
+        date: "2026-10-12", stamp: new Date(+now + value * 60000).toISOString(),
+      }, now, "2026-10-12", locale));
+    }, { minutes, locale });
+    const relative = new Intl.RelativeTimeFormat(locale);
+    assert.deepEqual(actual, minutes.map((n) => relative.format(n, "minute")));
+  }
+  for (const [zone, stamp] of [
+    ["Pacific/Auckland", "2026-10-14T11:00:00Z"],
+    ["America/Los_Angeles", "2026-10-15T07:00:00Z"],
+  ]) {
+    const actual = await page.evaluate(async ({zone, stamp}) => {
+      const ui = await import("/schedule-client.js");
+      const hass = { locale: {language: "en-IE", time_format: "24"} };
+      const row = { date: "2026-10-15", stamp };
+      return [row, {...row,stamp:null}].map((e) => ui.formatEpisodeTime(e, hass, zone, "2026-10-12"));
+    }, {zone, stamp});
+    assert.match(actual[0], /15 Oct.*\b0?0:00/);
+    assert.match(actual[1], /15 Oct.*Time unannounced/);
+    assert.doesNotMatch(actual[1], /\d+:\d+/);
+  }
+});
+
+test("Forced colors preserve keyboard actions and focus in Manage", async (t) => {
+  const page = await open(t, "admin", 320);
+  await page.emulateMedia({ forcedColors: "active" });
+  const dialog = await management(page);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Enter");
+  await dialog.locator("#show-search").waitFor();
+  await page.keyboard.type("Dark");
+  await page.keyboard.press("Enter");
+  const add = dialog.locator("[data-add-id='44']");
+  await add.waitFor();
+  for (let i=0; i < 8 && !await focused(add); i++) await page.keyboard.press("Tab");
+  assert.ok(await focused(add));
+  assert.notEqual(await add.evaluate((el) => getComputedStyle(el).outlineStyle), "none");
+  await page.keyboard.press("Enter");
+  const remove = dialog.locator("[data-remove-id='44']");
+  await remove.waitFor();
+  for (let i=0; i < 16 && !await focused(remove); i++) await page.keyboard.press("Tab");
+  assert.ok(await focused(remove));
+  await page.keyboard.press("Enter");
+  const cancel = dialog.locator("[data-cancel-remove]");
+  for (let i=0; i < 16 && !await focused(cancel); i++) await page.keyboard.press("Tab");
+  assert.ok(await focused(cancel));
+  await page.keyboard.press("Enter");
+  assert.equal(await remove.count(), 1);
+  await page.keyboard.press("Escape");
+  assert.ok(await focused(page.locator("#manage-shows")));
+  assert.equal(await page.evaluate(() => window.library.length), 3);
+});

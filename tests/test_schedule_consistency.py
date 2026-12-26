@@ -229,7 +229,9 @@ async def test_legacy_offset_keys_survive_reload(hass, freezer, monitor, episode
     assert len(airings) == 1
 
 
-@pytest.mark.parametrize("edit", [False, True, "manual refresh"])
+@pytest.mark.parametrize(
+    "edit", [False, True, "manual refresh", "remove", "rematch", "repeated edits"]
+)
 async def test_reminder_after_management_edit(
     hass, freezer, monitor, episode, severance, edit
 ):
@@ -253,6 +255,12 @@ async def test_reminder_after_management_edit(
     if edit:
         new = replace(severance, tvmaze_id=217, canonical_name="Another Show")
         assert await _async_replace_shows(hass, entry, (severance, new))
+        await hass.async_block_till_done()
+        if edit in ("rematch", "repeated edits"):
+            other = replace(new, tvmaze_id=218, canonical_name="Another edition")
+            assert await _async_replace_shows(hass, entry, (severance, other))
+        if edit in ("remove", "repeated edits"):
+            assert await _async_replace_shows(hass, entry, (severance,))
         await hass.async_block_till_done()
     await tick(hass, freezer, 24.05)
     if edit == "manual refresh":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,6 +17,21 @@ from custom_components.tv_show_monitor.const import (
     EVENT_EPISODE_TODAY,
     EVENT_STATUS_CHANGED,
 )
+
+
+def test_readme_links_every_notification_blueprint():
+    root = Path(__file__).parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    overview = readme.split("## Optional notification automation blueprints")[1].split(
+        "###"
+    )[0]
+    links = re.findall(r"\]\((blueprints/automation/[^)]+\.yaml)\)", overview)
+    actual = sorted(
+        path.relative_to(root).as_posix()
+        for path in (root / "blueprints/automation").glob("*.yaml")
+    )
+    assert sorted(links) == actual
+    assert "Advance reminder" in overview and "Maximum queued runs" in overview
 
 
 class _BlueprintLoader(yaml.SafeLoader):
@@ -153,6 +169,27 @@ async def test_blueprint_delivery_under_load(
     await hass.async_block_till_done()
     assert len(set(calls)) == len(calls) == size
     assert "maximum number of runs exceeded" not in caplog.text.lower()
+
+
+@pytest.mark.parametrize(
+    ("filename", "event_type"),
+    [
+        ("episode_notification", EVENT_EPISODE_TODAY),
+        ("advance_reminder", EVENT_EPISODE_REMINDER),
+    ],
+)
+async def test_blueprint_full_season_release(hass, tmp_path, filename, event_type):
+    """The queue must hold a whole season for a single show under a slow receiver."""
+    gate, calls = await run_blueprint(hass, tmp_path, filename, show_id=216)
+    try:
+        for i in range(128):
+            send(hass, event_type, i, show_id=216)
+        for _ in range(15):
+            await asyncio.sleep(0)
+    finally:
+        gate.set()
+    await hass.async_block_till_done()
+    assert len(set(calls)) == len(calls) == 128
 
 
 async def test_blueprint_limits_and_recovery_messages(hass, tmp_path, freezer, caplog):
