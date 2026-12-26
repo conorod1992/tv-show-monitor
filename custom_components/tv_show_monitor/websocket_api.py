@@ -41,6 +41,15 @@ WS_CHANGE_MATCH = f"{DOMAIN}/change_match"
 WS_REMOVE = f"{DOMAIN}/remove"
 
 
+def _show_id(value: object) -> int:
+    """Reject booleans and fractional IDs instead of editing a different show."""
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or value < 1:
+        raise vol.Invalid("Expected a positive TVmaze ID")
+    return value
+
+
 @callback
 def async_register_websocket_api(hass: HomeAssistant) -> None:
     """Register viewer management commands once per Home Assistant process."""
@@ -125,7 +134,7 @@ async def websocket_search(
     {
         vol.Required("type"): WS_ADD,
         vol.Required("query"): vol.All(str, vol.Length(min=1, max=100)),
-        vol.Required("tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Required("tvmaze_id"): _show_id,
     }
 )
 @async_response
@@ -208,8 +217,8 @@ async def websocket_add(
     {
         vol.Required("type"): WS_CHANGE_MATCH,
         vol.Optional("confirm_device_change"): bool,
-        vol.Required("old_tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
-        vol.Required("tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Required("old_tvmaze_id"): _show_id,
+        vol.Required("tvmaze_id"): _show_id,
         vol.Required("query"): vol.All(str, vol.Length(min=1, max=100)),
     }
 )
@@ -299,7 +308,7 @@ async def websocket_change_match(
 @websocket_command(
     {
         vol.Required("type"): WS_REMOVE,
-        vol.Required("tvmaze_id"): vol.All(vol.Coerce(int), vol.Range(min=1)),
+        vol.Required("tvmaze_id"): _show_id,
     }
 )
 @async_response

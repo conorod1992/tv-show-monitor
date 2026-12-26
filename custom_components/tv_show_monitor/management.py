@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -27,17 +28,33 @@ async def async_reload_options(
 ) -> bool:
     """Keep frontend registrations and existing poll deadlines across an edit."""
     key = management_reload_key(entry)
-    hass.data[key] = True
+    task: asyncio.Task[bool] | None = hass.data.get(key)
+    if task is None:
+        # Mark the reload before publishing options or notifying listeners.
+        task = hass.async_create_task(
+            _async_apply_options(hass, entry, key), eager_start=False
+        )
+        hass.data[key] = task
+    if options is not None:
+        hass.config_entries.async_update_entry(entry, options=options)
+    # A browser disconnect must not interrupt a shared reload.
+    return await asyncio.shield(task)
+
+
+async def _async_apply_options(
+    hass: HomeAssistant, entry: ConfigEntry, key: str
+) -> bool:
+    """Keep the panel registered until even an edit made during setup is loaded."""
     try:
-        # The options flow has already written its options. For viewer edits,
-        # mark the operation before update listeners can request a second reload.
-        if options is not None:
-            hass.config_entries.async_update_entry(entry, options=options)
-        try:
-            return await hass.config_entries.async_reload(entry.entry_id)
-        except Exception:
-            _LOGGER.exception("Unable to reload TV Show Monitor after saving changes")
-            return False
+        while True:
+            requested = entry.options
+            if not await hass.config_entries.async_reload(entry.entry_id):
+                return False
+            if requested == entry.options:
+                return True
+    except Exception:
+        _LOGGER.exception("Unable to reload TV Show Monitor after saving changes")
+        return False
     finally:
         hass.data.pop(key, None)
         if entry.state is not ConfigEntryState.LOADED:

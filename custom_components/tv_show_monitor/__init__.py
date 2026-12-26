@@ -59,7 +59,7 @@ async def async_setup_entry(
 
     @callback
     def remove_frontend() -> None:
-        if hass.data.get(reload_key) is not True:
+        if reload_key not in hass.data:
             async_unregister_frontend(hass)
 
     entry.async_on_unload(remove_frontend)
@@ -73,7 +73,7 @@ async def async_setup_entry(
         shows,
         int(entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL_HOURS)),
         entry,
-        skip_initial_unchanged=hass.data.get(reload_key) is True,
+        skip_initial_unchanged=reload_key in hass.data,
     )
     entry.async_on_unload(coordinator.async_shutdown)
     entry.runtime_data = TVShowMonitorRuntimeData(coordinator)
@@ -107,7 +107,7 @@ async def async_setup_entry(
         if (
             coordinator.active
             and updated.options != initial_options
-            and not hass.data.get(reload_key)
+            and reload_key not in hass.data
         ):
             await async_reload_options(hass, updated)
 

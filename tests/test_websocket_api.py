@@ -214,7 +214,7 @@ async def test_management_reload_flag_is_scoped_and_cleared(
     observed = []
 
     async def reload_entry(_entry_id):
-        observed.append(hass.data.get(key))
+        observed.append(key in hass.data)
         return True
 
     with patch.object(hass.config_entries, "async_reload", side_effect=reload_entry):
@@ -409,3 +409,19 @@ async def test_rematch_requires_consent_before_changing_device(
         assert reply["error"]["code"] == "confirmation_required"
         assert not entry.options
         reload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("bad_id", [True, 1.5, "1.5", 0])
+async def test_invalid_identity_never_removes_another_show(
+    hass, hass_ws_client, bad_id
+):
+    show = candidate(1, "One").as_configured_show("One").as_dict()
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_SHOWS: [show]})
+    entry.add_to_hass(hass)
+    client = await _management_client(hass, hass_ws_client)
+    with patch.object(hass.config_entries, "async_reload", return_value=True) as reload:
+        await client.send_json_auto_id({"type": WS_REMOVE, "tvmaze_id": bad_id})
+        response = await client.receive_json()
+    assert not response["success"]
+    assert entry.options.get(CONF_SHOWS, entry.data[CONF_SHOWS]) == [show]
+    reload.assert_not_awaited()
