@@ -173,7 +173,7 @@ async def test_persisted_state_restored_after_restart(hass, severance, episode):
             "216": LastKnownState(
                 has_successful_value=True,
                 episode=episode,
-                last_successful_update="saved",
+                last_successful_update="2026-03-01T04:05:06Z",
                 show_status="Running",
                 previous_episode=episode,
                 consecutive_not_found=2,
@@ -184,7 +184,7 @@ async def test_persisted_state_restored_after_restart(hass, severance, episode):
     assert coordinator._states[216].episode == episode
     assert coordinator._states[216].previous_episode == episode
     assert coordinator._states[216].show_status == "Running"
-    assert coordinator._states[216].last_successful_update == "saved"
+    assert coordinator._states[216].last_successful_update == "2026-03-01T04:05:06Z"
     assert coordinator._states[216].consecutive_not_found == 2
 
 

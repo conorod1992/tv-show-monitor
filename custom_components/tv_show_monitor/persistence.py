@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import date
 from typing import Any
 
 from homeassistant.core import CoreState
 from homeassistant.helpers.storage import Store
 
 from .const import LastKnownState
-from .schedule import parse_stamp
+from .schedule import parse_stamp, validate_airing
 
 
 class ScheduleStore(Store[dict[str, object]]):
@@ -62,13 +61,23 @@ def restore_state(raw: dict[str, Any]) -> LastKnownState:
         "last_successful_update",
         "last_update_attempt",
         "episodes_verified_at",
+        "airings_tracked_from",
     ):
-        if (stamp := parse_stamp(getattr(state, field))) and stamp.year in (1, 9999):
+        if raw.get(field) is not None and parse_stamp(getattr(state, field)) is None:
             raise ValueError("Unsupported cached timestamp")
+    for item in [
+        *(raw.get("episodes") or []),
+        raw.get("episode"),
+        raw.get("previous_episode"),
+    ]:
+        if item is not None and type(item.get("episode_id")) is not int:
+            raise ValueError("Invalid cached episode ID")
+    if len({episode.episode_id for episode in state.episodes}) != len(state.episodes):
+        raise ValueError("Repeated cached episode ID")
     for episode in (*state.episodes, state.episode, state.previous_episode):
-        if episode is not None and (
-            episode.episode_id <= 0
-            or date.fromisoformat(episode.air_date).year in (1, 9999)
-        ):
-            raise ValueError("Invalid cached episode identity or date")
+        if episode is None:
+            continue
+        if episode.episode_id <= 0:
+            raise ValueError("Invalid cached episode ID")
+        validate_airing(episode.air_date, episode.air_time, episode.air_stamp)
     return state

@@ -25,9 +25,24 @@ def parse_stamp(value: str | None) -> datetime | None:
         return None
     try:
         stamp = datetime.fromisoformat(value)
-        return stamp.astimezone(UTC) if stamp.tzinfo is not None else None
+        if stamp.tzinfo is None:
+            return None
+        utc = stamp.astimezone(UTC)
+        # Leave room for local offsets, lead times and calendar end boundaries.
+        return utc if 1 < utc.year < 9999 else None
     except ValueError, OverflowError:
         return None
+
+
+def validate_airing(air_date: str, air_time: str | None, air_stamp: str | None) -> None:
+    """Validate published dates and instants from TVmaze and saved snapshots."""
+    day = date.fromisoformat(air_date)
+    if not 1 < day.year < 9999 or day.isoformat() != air_date:
+        raise ValueError("Invalid episode date")
+    if air_time:
+        time.fromisoformat(air_time)
+    if air_stamp and parse_stamp(air_stamp) is None:
+        raise ValueError("Invalid episode timestamp")
 
 
 def episode_stamp(episode: EpisodeInfo) -> datetime | None:

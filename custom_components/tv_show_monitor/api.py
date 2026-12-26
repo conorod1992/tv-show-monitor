@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import date, time
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Any
@@ -20,7 +19,7 @@ from .const import (
     ShowScheduleInfo,
 )
 from .pacing import RequestPacer
-from .schedule import parse_stamp
+from .schedule import validate_airing
 
 _LOGGER = logging.getLogger(__name__)
 REQUEST_TIMEOUT = 15
@@ -292,14 +291,9 @@ def _parse_episode(value: Any) -> EpisodeInfo | None:
     air_time = _optional_str(value, "airtime")
     air_stamp = _optional_str(value, "airstamp")
     try:
-        if date.fromisoformat(air_date).isoformat() != air_date:
-            raise ValueError
-        if air_time:
-            time.fromisoformat(air_time)
+        validate_airing(air_date, air_time, air_stamp)
     except ValueError as err:
-        raise TVMazeResponseError("Invalid episode date or airtime") from err
-    if air_stamp and parse_stamp(air_stamp) is None:
-        raise TVMazeResponseError("Invalid episode timestamp")
+        raise TVMazeResponseError("Invalid episode date, time or timestamp") from err
     return EpisodeInfo(
         episode_id=episode_id,
         name=name,
@@ -426,7 +420,7 @@ def _optional_int(data: dict[str, Any], key: str) -> int | None:
     value = data.get(key)
     if value is None:
         return None
-    if not isinstance(value, int):
+    if type(value) is not int:
         raise TVMazeResponseError(f"Episode contains invalid {key}")
     return value
 

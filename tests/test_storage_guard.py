@@ -77,6 +77,40 @@ async def test_storage_load_failure_blocks_first_refresh_write(
         {"shows": {"216": {"delivered_events": [1]}}},
         {"shows": {"216": {"has_successful_value": "false"}}},
         {"shows": {"216": {"episodes_verified_at": "9999-12-31T23:59:59Z"}}},
+        {"shows": {"216": {"last_update_attempt": "not a timestamp"}}},
+        {
+            "shows": {
+                "216": {
+                    "episode": {
+                        "episode_id": True,
+                        "name": "Pilot",
+                        "air_date": "2024-01-01",
+                    }
+                }
+            }
+        },
+        {
+            "shows": {
+                "216": {
+                    "episode": {
+                        "episode_id": 1,
+                        "name": "Pilot",
+                        "air_date": "2024-01-01",
+                        "air_stamp": "9999-12-31T23:59:59Z",
+                    }
+                }
+            }
+        },
+        {
+            "shows": {
+                "216": {
+                    "episodes": [
+                        {"episode_id": 1, "name": "Pilot", "air_date": "2024-01-01"}
+                    ]
+                    * 2
+                }
+            }
+        },
     ],
 )
 async def test_bad_cache_is_read_only_until_reload(hass, severance, bad):
