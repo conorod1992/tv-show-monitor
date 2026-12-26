@@ -365,3 +365,51 @@ async def test_failed_managed_setup_removes_panel(hass, monitor, severance):
         assert not await _async_replace_shows(hass, entry, (severance,))
         remove.assert_called_once_with(hass)
     assert await hass.config_entries.async_reload(entry.entry_id)
+
+
+async def test_reminder_stream_advances_after_delivery(
+    hass, monitor, freezer, hass_ws_client, episode
+):
+    entry, fetch = monitor
+    await start(hass, entry)
+    ws = await hass_ws_client(hass)
+    await ws.send_json_auto_id({"type": WS_SCHEDULE})
+    assert (await ws.receive_json())["success"]
+    reminder = (await ws.receive_json())["event"]["shows"][0]["reminder"]
+    assert reminder == {
+        "status": "scheduled",
+        "at": (T + timedelta(minutes=30)).isoformat(),
+        "lead_minutes": 30,
+        "episode_id": episode.episode_id,
+        "requires_refresh": False,
+    }
+    await tick(hass, freezer, 0.5)
+    assert (await ws.receive_json())["event"]["shows"][0]["reminder"][
+        "status"
+    ] == "leads_passed"
+    await tick(hass, freezer, 1)
+    assert (await ws.receive_json())["event"]["shows"][0]["reminder"][
+        "status"
+    ] == "not_scheduled"
+    assert fetch.await_count == 1
+
+
+async def test_reminder_explains_eligibility(hass, monitor, episode):
+    entry, _ = monitor
+    coordinator = await start(hass, entry)
+    state = coordinator._states[216]
+
+    def status(**changes):
+        coordinator._states[216] = replace(state, **changes)
+        return coordinator.next_reminder(216, T)["status"]
+
+    assert status(last_attempt_successful=False) == "stale"
+    assert status(episodes_verified_at=None) == "unverified"
+    assert status(unconfirmed_episode_ids=(episode.episode_id,)) == "unconfirmed"
+    assert status(episode=None, episodes=()) == "not_scheduled"
+    assert status(episode=replace(episode, air_time=""), episodes=()) == "date_only"
+    future = replace(episode, air_stamp=(T + timedelta(days=2)).isoformat())
+    assert status(episode=future, episodes=()) == "scheduled"
+    assert coordinator.next_reminder(216, T)["requires_refresh"]
+    coordinator._reminder_leads = ()
+    assert status() == "disabled"

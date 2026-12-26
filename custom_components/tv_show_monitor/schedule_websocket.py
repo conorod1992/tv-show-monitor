@@ -202,5 +202,6 @@ def _show_payload(
         "verified_at": state.episodes_verified_at,
         "last_successful_update": state.last_successful_update,
         "truncated": state.episodes_truncated,
+        "reminder": coordinator.next_reminder(show.tvmaze_id, now),
         "episodes": episodes,
     }

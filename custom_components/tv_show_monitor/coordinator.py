@@ -235,6 +235,7 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
             changed |= self._check_episode_events(show)
         if changed:
             self._queue_save()
+        self._queue_update()
 
     async def _async_update_data(self) -> dict[int, ShowUpdateResult]:
         """Run an initial or explicit refresh through Core's usual coordinator."""
@@ -712,6 +713,44 @@ class TVShowMonitorCoordinator(DataUpdateCoordinator[dict[int, ShowUpdateResult]
         self._airing_listeners[show.tvmaze_id] = async_track_point_in_time(
             self.hass, _handle_airing, deadline
         )
+
+    def next_reminder(self, show_id: int, now: datetime) -> dict[str, str | int | bool]:
+        """Explain the next automation event using the live timer's eligibility rules."""
+        state = self._states.get(show_id)
+        if not self._reminder_leads:
+            return {"status": "disabled"}
+        if state is None or not self._startup_events_ready:
+            return {"status": "unavailable"}
+        if state.unconfirmed_episode_ids:
+            return {"status": "unconfirmed"}
+        freshness = schedule_freshness(state, now, self.poll_interval, self.zone)
+        if freshness != "fresh":
+            return {"status": freshness}
+        deadline = min(
+            (item for item in self._reminder_deadlines(state, now) if item[0] > now),
+            key=lambda item: (item[0], item[1].episode_id),
+            default=None,
+        )
+        if deadline:
+            due, episode, lead, _ = deadline
+            expires = freshness_expires(state, now, self.poll_interval, self.zone)
+            return {
+                "status": "scheduled",
+                "at": due.isoformat(),
+                "episode_id": episode.episode_id,
+                "lead_minutes": lead,
+                "requires_refresh": expires is not None and due >= expires,
+            }
+        future = [
+            episode
+            for episode in actionable_episodes(state)
+            if local_date(episode, self.zone) and not has_aired(episode, now, self.zone)
+        ]
+        if not future:
+            return {"status": "not_scheduled"}
+        if not any(episode_stamp(episode) for episode in future):
+            return {"status": "date_only"}
+        return {"status": "leads_passed"}
 
     def _reminder_deadlines(
         self, state: LastKnownState, now: datetime
