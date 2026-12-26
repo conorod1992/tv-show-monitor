@@ -103,7 +103,12 @@ async def test_search_marks_already_configured_results(hass, hass_ws_client, sev
 
     assert response["success"] is True
     assert response["result"]["query"] == "Severance"
-    assert response["result"]["candidates"][0]["already_added"] is True
+    first = response["result"]["candidates"][0]
+    assert first["already_added"] is True
+    assert (
+        first["label"] == "Severance (2022, Test Network, United States) · TVmaze #216"
+    )
+    assert first["status"] == "Running"
     assert response["result"]["candidates"][1]["already_added"] is False
     search.assert_awaited_once_with("Severance")
 

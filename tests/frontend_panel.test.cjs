@@ -1,28 +1,18 @@
 "use strict";
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const vm = require("node:vm");
 
-const source = fs.readFileSync(
-  "custom_components/tv_show_monitor/frontend/tv-show-monitor-panel.js", "utf8"
-);
 let Panel;
 class Element {
   attachShadow() {
     this.shadowRoot = { innerHTML: "" };
   }
 }
-const context = {
-  HTMLElement: Element,
-  customElements: {
-    get: () => undefined,
-    define: (_name, ctor) => { Panel = ctor; },
-  },
-  navigator: { language: "en-IE" },
-  Intl,
-  Date,
+global.HTMLElement = Element;
+global.customElements = {
+  get: () => undefined,
+  define: (_name, ctor) => { Panel = ctor; },
 };
-vm.runInNewContext(source, context, { filename: "tv-show-monitor-panel.js" });
+require("../custom_components/tv_show_monitor/frontend/tv-show-monitor-panel.js");
 assert.ok(Panel, "panel registered as custom element");
 const panel = new Panel();
 panel._hass = { config: { time_zone: "Europe/Dublin" }, locale: { language: "en-IE" } };
@@ -37,6 +27,7 @@ function showState(name, stamp, status = "Running") {
       next_episode_found: Boolean(stamp),
       episode_id: 123,
       air_stamp: stamp,
+      air_time: stamp ? stamp.slice(11, 16) : "",
       air_date: stamp?.slice(0, 10),
     },
   };
@@ -151,6 +142,10 @@ async function checkSuccessfulAddClearsSearch() {
   managePanel._renderManage();
   assert.equal(managePanel._searchQuery, "Doctor", "unsubmitted edits survive a dialog rebuild");
   await managePanel._addShow(2);
+  assert.equal(managePanel._manageData.shows.length, 0, "a draft is not a submitted search");
+  managePanel._submittedSearch = { query: "Doctor", target: null };
+  managePanel._searchResults = [{ tvmaze_id: 2, name: "Doctor Who" }];
+  await managePanel._addShow(2);
   assert.equal(managePanel._searchQuery, "", "successful add clears the submitted query");
   assert.match(host.innerHTML, /placeholder="Search TVmaze by show title" value=""/);
 }
@@ -184,10 +179,12 @@ function checkViewerFiltersAndStaleness() {
   assert.match(viewer._freshnessWarning(upcoming), /update failed/i);
   unscheduled.attr.poll_interval_hours = 24;
   unscheduled.attr.show_status = "Ended";
-  unscheduled.attr.last_successful_update = new Date(Date.now() - 90 * 86400000).toISOString();
+  unscheduled.attr.last_successful_update = new Date(Date.now() - 29 * 86400000).toISOString();
   unscheduled.attr.last_attempt_successful = true;
   assert.equal(viewer._freshnessWarning(unscheduled), "",
     "ended shows are not flagged for intentionally infrequent checks");
+  unscheduled.attr.last_successful_update = new Date(Date.now() - 31 * 86400000).toISOString();
+  assert.match(viewer._freshnessWarning(unscheduled), /outdated/i);
   const unavailable = showState("First check failed", null);
   unavailable.state = "unavailable";
   unavailable.attributes.last_attempt_successful = false;
@@ -213,7 +210,12 @@ async function checkViewerRematch() {
   editor._searchResults = [{ tvmaze_id: 4, name: "New", already_added: false }];
   assert.match(editor._candidateRow(editor._searchResults[0]), /Use match/);
   assert.match(editor._candidateRow({ tvmaze_id: 216, name: "Old", already_added: true }), /Current/);
+  editor._submittedSearch = { query: "New", target: 216 };
   await editor._changeShowMatch(4);
+  assert.equal(requests.length, 0);
+  assert.equal(editor._pendingChange, 4);
+  await editor._changeShowMatch(4, true);
+  assert.equal(requests[0].confirm_device_change, true);
   assert.equal(requests[0].type, "tv_show_monitor/change_match");
   assert.equal(requests[0].old_tvmaze_id, 216);
   assert.equal(requests[0].tvmaze_id, 4);

@@ -388,6 +388,6 @@ def _candidate_payload(
         "status": candidate.status,
         "network": candidate.network,
         "country": candidate.country,
-        "label": candidate.label,
+        "label": candidate.as_configured_show(candidate.name).label,
         "already_added": already_added,
     }

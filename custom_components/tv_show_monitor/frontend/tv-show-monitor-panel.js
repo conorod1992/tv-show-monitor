@@ -1,3 +1,5 @@
+import * as ui from "./schedule-client.js";
+
 const DOMAIN = "tv_show_monitor";
 
 class TVShowMonitorPanel extends HTMLElement {
@@ -5,6 +7,10 @@ class TVShowMonitorPanel extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._hass = null;
+    this._ui = ui;
+    this._searchState = "idle";
+    this._submittedSearch = null;
+    this._pendingChange = null;
     this._initialized = false;
     this._manageOpen = false;
     this._viewerQuery = "";
@@ -35,12 +41,26 @@ class TVShowMonitorPanel extends HTMLElement {
     this._showDetail = null;
   }
 
+  _t(key, values) {
+    return ui.translate(this._hass, key, values);
+  }
+
+  _label(key, values) {
+    return ui.escapeHtml(this._t(key, values));
+  }
+
   set hass(value) {
+    const previous = this._hass;
     this._hass = value;
     if (!this._initialized) this._renderShell();
+    if (!previous || ui.language(previous) !== ui.language(value) ||
+        previous.locale?.time_format !== value.locale?.time_format) {
+      this._localizeShell();
+      if (this._manageOpen) this._renderManage();
+    }
+    this._connectSchedule();
     if (this._showStatesChanged(value)) this._renderContent();
     this._syncAdminControls();
-    this._connectSchedule();
   }
 
   connectedCallback() {
@@ -51,34 +71,56 @@ class TVShowMonitorPanel extends HTMLElement {
     this._scheduleStop?.();
     this._scheduleStop = null;
     this._scheduleConnection = null;
+    this._scheduleData = null;
+    this._lastStableShows = null;
+    if (this._manageOpen) this._closeManage();
+    this.shadowRoot.querySelector("#show-detail-dialog")?.close();
     clearInterval(this._scheduleClock);
   }
 
   _connectSchedule() {
     const connection = this._hass?.connection;
-    if (!this.isConnected || !connection?.subscribeMessage || this._scheduleConnection === connection) return;
+    if (!this.isConnected || this._scheduleConnection === connection) return;
     this._scheduleStop?.();
+    if (this._scheduleConnection) {
+      if (this._manageOpen) this._closeManage();
+      this.shadowRoot.querySelector("#show-detail-dialog")?.close();
+      this._lastStableShows = null;
+      this._showMutationExpectedCount = null;
+    }
     this._scheduleConnection = connection;
     this._scheduleData = null;
     this._scheduleUnavailable = false;
+    this._retryable = false;
     clearInterval(this._scheduleClock);
-    this._scheduleModule ??= import("./schedule-client.js");
-    this._scheduleModule.then((ui) => {
-      if (!this.isConnected || this._scheduleConnection !== connection) return;
-      this._ui = ui;
-      this._scheduleStop = ui.observeSchedule(connection, (value) => {
-        this._scheduleUnavailable = value.available === false;
-        if (value.available) this._scheduleData = value;
-        this._renderContent();
-      });
-      this._scheduleClock = setInterval(() => {
-        if (!document.hidden && this._scheduleData) this._renderContent();
-      }, 60_000);
-    }).catch(() => {
-      if (this._scheduleConnection !== connection) return;
-      this._scheduleUnavailable = true;
+    this._renderContent();
+    if (!connection?.subscribeMessage) return;
+    this._scheduleStop = ui.observeSchedule(connection, (value) => {
+      this._scheduleUnavailable = value.available === false;
+      this._retryable = value.retryable === true;
+      this._scheduleData = value.available ? value : null;
+      if (value.available) this._syncManagedShows(value.shows);
       this._renderContent();
+      this._syncAdminControls();
     });
+    this._scheduleClock = setInterval(() => {
+      if (!document.hidden && this._scheduleData) this._renderContent();
+    }, 60_000);
+  }
+
+  _localizeShell() {
+    this.dir = ui.textDirection(this._hass);
+    this.lang = ui.language(this._hass);
+    for (const element of this.shadowRoot.querySelectorAll?.("[data-message]") || []) {
+      element.textContent = this._t(element.dataset.message);
+    }
+    const search = this.shadowRoot.querySelector?.("#viewer-search");
+    if (search) {
+      search.placeholder = this._t("searchHint");
+      search.setAttribute("aria-label", this._t("searchLibrary"));
+      this.shadowRoot.querySelector(".viewer-controls").setAttribute("aria-label", this._t("filter"));
+      this.shadowRoot.querySelector("#menu-button").setAttribute("aria-label", this._t("menu"));
+    }
   }
 
   _showStatesChanged(hass) {
@@ -88,7 +130,7 @@ class TVShowMonitorPanel extends HTMLElement {
       )
     );
     const date = this._dateKey(new Date());
-    const locale = hass.locale?.language || navigator.language;
+    const locale = `${ui.language(hass)}:${hass.locale?.time_format}`;
     const zone = this._timeZone();
     const changed = this._renderedStates === null ||
       this._renderedDate !== date ||
@@ -115,6 +157,7 @@ class TVShowMonitorPanel extends HTMLElement {
 
   set narrow(value) {
     this._narrow = value;
+    this.toggleAttribute("narrow", Boolean(value));
   }
 
   _renderShell() {
@@ -123,29 +166,41 @@ class TVShowMonitorPanel extends HTMLElement {
       <div class="page">
         <header>
           <div class="header-copy">
+            <button type="button" id="menu-button">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+            </button>
             <h1>TV Show Monitor</h1>
           </div>
           <div class="header-actions">
-            <button id="refresh-schedule" class="manage-button" type="button" hidden>Refresh schedule</button>
-            <button id="manage-shows" class="manage-button" type="button" hidden>Manage shows</button>
+            <button id="refresh-schedule" class="manage-button" type="button" hidden data-message="refresh"></button>
+            <button id="manage-shows" class="manage-button" type="button" hidden data-message="manage"></button>
           </div>
         </header>
         <p id="refresh-feedback" role="status" hidden></p>
         <dl id="schedule-summary" class="schedule-summary" hidden></dl>
-        <div class="viewer-controls" role="group" aria-label="Filter monitored shows">
-          <label class="visually-hidden" for="viewer-search">Search monitored shows</label>
-          <input id="viewer-search" type="search" autocomplete="off" placeholder="Search followed shows…" aria-label="Search monitored shows">
+        <div class="viewer-controls" role="group">
+          <label class="visually-hidden" for="viewer-search" data-message="searchLibrary"></label>
+          <input id="viewer-search" type="search" autocomplete="off">
           <div class="viewer-filter-buttons">
-            <button type="button" data-view-filter="all" aria-pressed="true">All</button>
-            <button type="button" data-view-filter="next7" aria-pressed="false">Next 7 days</button>
-            <button type="button" data-view-filter="unscheduled" aria-pressed="false">Not scheduled</button>
+            <button type="button" data-view-filter="all" aria-pressed="true" data-message="all"></button>
+            <button type="button" data-view-filter="next7" aria-pressed="false" data-message="week"></button>
+            <button type="button" data-view-filter="unscheduled" aria-pressed="false" data-message="unscheduled"></button>
           </div>
         </div>
         <div id="content"></div>
       </div>
-      <div id="dialog-host"></div>
+      <dialog id="dialog-host" class="manage-dialog" aria-labelledby="manage-title"></dialog>
       <dialog id="show-detail-dialog" aria-labelledby="show-detail-title"></dialog>
     `;
+    this.shadowRoot.querySelector("#menu-button").addEventListener("click", () => {
+      this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true }));
+    });
+    const host = this.shadowRoot.querySelector("#dialog-host");
+    host.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      this._closeManage();
+    });
+    host.addEventListener("keydown", (event) => this._trapManageFocus(event));
     this.shadowRoot.querySelector("#manage-shows").addEventListener("click", () => this._openManage());
     this.shadowRoot.querySelector("#refresh-schedule").addEventListener("click", () => this._refreshSchedule());
     this.shadowRoot.querySelector("#viewer-search").addEventListener("input", (event) => {
@@ -173,8 +228,13 @@ class TVShowMonitorPanel extends HTMLElement {
       this._renderScheduleContent();
       return;
     }
+    const summary = this.shadowRoot.querySelector("#schedule-summary");
+    if (summary) {
+      summary.hidden = true;
+      summary.innerHTML = "";
+    }
     if (this.isConnected && this._hass.connection?.subscribeMessage && !this._scheduleUnavailable) {
-      this.shadowRoot.querySelector("#content").innerHTML = '<p class="empty" role="status">Loading episode schedules…</p>';
+      this.shadowRoot.querySelector("#content").innerHTML = `<p class="empty" role="status">${this._label("loading")}</p>`;
       return;
     }
 
@@ -199,10 +259,13 @@ class TVShowMonitorPanel extends HTMLElement {
       this._lastStableShows = shows;
     }
 
-    const visibleShows = shows.filter((show) => this._viewerIncludes(show));
+    const visibleShows = shows.filter((show) => this._viewerIncludes(show)).map((show) =>
+      this._viewerFilter === "unscheduled" && show.group === "recent"
+        ? { ...show, group: show.attr.show_status === "Ended" ? "ended" : "unscheduled", hasEpisode: false }
+        : show);
     const today = visibleShows.filter((show) => show.group === "today");
     const upcoming = visibleShows.filter((show) => show.group === "upcoming");
-    const recent = visibleShows
+    const recent = this._viewerFilter === "unscheduled" ? [] : visibleShows
       .flatMap((show) => [this._recentNextFromShow(show), this._recentFromShow(show)])
       .filter((show) => show !== null)
       .filter((show, index, array) => array.findIndex((other) =>
@@ -216,17 +279,19 @@ class TVShowMonitorPanel extends HTMLElement {
 
     const content = this.shadowRoot.querySelector("#content");
     content.innerHTML = `
-      ${this._scheduleUnavailable ? '<p class="schedule-warning">The expanded schedule is unavailable. Showing any dates available from the sensors.</p>' : ""}
-      ${shows.length === 0 ? this._emptyState() : ""}
-      ${shows.length > 0 && visibleShows.length === 0 ? '<div class="empty">No shows match these filters.</div>' : ""}
-      ${this._section("Today", today)}
-      ${this._section("Coming up", upcoming)}
-      ${this._section("Recent", recent)}
-      ${this._section("No episode scheduled", unscheduled)}
-      ${this._section("Ended", ended)}
-      ${updating ? `<div class="viewer-updating" aria-live="polite"><span>Updating shows…</span></div>` : ""}
+      ${this._scheduleUnavailable ? `<p class="schedule-warning" role="status">${this._label("fallback")}</p>` : ""}
+      ${this._retryable ? `<button type="button" class="manage-button" id="retry-schedule">${this._label("retry")}</button>` : ""}
+      ${shows.length === 0 && !this._scheduleUnavailable ? this._emptyState() : ""}
+      ${shows.length > 0 && visibleShows.length === 0 ? `<div class="empty">${this._label("noMatches")}</div>` : ""}
+      ${this._section(this._t("today"), today)}
+      ${this._section(this._t("comingUp"), upcoming)}
+      ${this._section(this._t("recent"), recent)}
+      ${this._section(this._t("nothing"), unscheduled)}
+      ${this._section(this._t("ended"), ended)}
+      ${updating ? `<div class="viewer-updating" aria-live="polite"><span>${this._label("updating")}</span></div>` : ""}
     `;
 
+    content.querySelector?.("#retry-schedule")?.addEventListener("click", () => ui.retrySchedule(this._scheduleConnection));
     content.querySelectorAll("[data-entity-id]").forEach((element) => {
       const openDetails = () => {
         this.dispatchEvent(
@@ -251,7 +316,7 @@ class TVShowMonitorPanel extends HTMLElement {
     if (this._viewerQuery.trim() && !show.name.toLocaleLowerCase().includes(this._viewerQuery.trim().toLocaleLowerCase())) {
       return false;
     }
-    if (this._viewerFilter === "unscheduled") return show.group === "unscheduled";
+    if (this._viewerFilter === "unscheduled") return ["unscheduled", "recent", "ended"].includes(show.group);
     if (this._viewerFilter !== "next7") return true;
     if (show.group !== "today" && show.group !== "upcoming") return false;
     const key = show.airing ? this._dateKey(show.airing) : show.attr.air_date;
@@ -287,10 +352,10 @@ class TVShowMonitorPanel extends HTMLElement {
     const feedback = this.shadowRoot.querySelector("#refresh-feedback");
     button.disabled = true;
     feedback.hidden = false;
-    feedback.textContent = "Refreshing TVmaze schedules…";
+    feedback.textContent = this._t("refreshing");
     try {
       await this._hass.callWS({ type: `${DOMAIN}/refresh` });
-      feedback.textContent = "Schedule refresh requested.";
+      feedback.textContent = this._t("refreshed");
     } catch (error) {
       feedback.textContent = this._errorText(error);
     } finally {
@@ -306,22 +371,24 @@ class TVShowMonitorPanel extends HTMLElement {
     const today = ui.dateKey(now, zone);
     const query = this._viewerQuery.trim().toLocaleLowerCase();
     const filter = this._viewerFilter;
+    const names = ui.displayNames(shows);
     const byId = new Map(shows.map((show) => [show.id, show]));
     const episodes = shows.flatMap((show) => show.episodes.map((episode) => ({ show, episode })));
-    const byEpisode = (a, b) => ui.compareEpisodes(a.episode, b.episode);
-    const matches = (show) => show.name.toLocaleLowerCase().includes(query);
+    const byEpisode = ui.compareEpisodes;
+    const matches = (show) => ui.showLabel(show).toLocaleLowerCase().includes(query);
     const thisWeek = ({ episode }) => {
       const days = ui.dayDifference(today, episode.date);
       return days >= 0 && days < 7;
     };
     const visible = episodes.filter(({ show }) => matches(show));
+    const upcoming = (episode) => ui.eligible(episode) && !ui.isAired(episode, today, now);
     const active = this.shadowRoot.activeElement?.dataset.focusKey;
     const summary = this.shadowRoot.querySelector("#schedule-summary");
     const allUnavailable = shows.length > 0 && shows.every((show) => show.freshness === "unavailable");
     const metrics = [
-      [allUnavailable ? "—" : episodes.filter(({ episode }) => episode.date === today).length, "Episodes today"],
-      [allUnavailable ? "—" : episodes.filter(thisWeek).length, "Episodes this week"],
-      [shows.length, "Followed shows"],
+      [allUnavailable ? "—" : episodes.filter(({ episode }) => episode.date === today).length, this._t("todayCount")],
+      [allUnavailable ? "—" : episodes.filter(thisWeek).length, this._t("weekCount")],
+      [shows.length, this._t("following")],
     ].map(([value, name]) => `<div><dt>${name}</dt><dd>${value}</dd></div>`).join("");
     if (summary.innerHTML !== metrics) summary.innerHTML = metrics;
     summary.hidden = false;
@@ -335,7 +402,7 @@ class TVShowMonitorPanel extends HTMLElement {
       omitted ||= shown.length < groups.length;
       if (!shown.length) return "";
       return `<section class="viewer-section"><h2>${name}</h2><div class="grid">${shown.map(
-        ({ show, entries }) => this._scheduleTile(show, entries, name, now, today, locale, zone),
+        ({ show, entries }) => this._scheduleTile(show, entries, name, now, today, locale, zone, names.get(show.id)),
       ).join("")}</div></section>`;
     };
     const grouped = (items) => {
@@ -346,15 +413,14 @@ class TVShowMonitorPanel extends HTMLElement {
       }
       return Array.from(groups.values());
     };
-    const unscheduled = shows.filter((show) => matches(show) && !show.episodes.some(
-      (episode) => episode.date === today || !ui.isAired(episode, today, now),
-    )).sort((a, b) => a.name.localeCompare(b.name));
+    const unscheduled = shows.filter((show) => matches(show) && !show.episodes.some(upcoming))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id - b.id);
     const statusGroups = new Map([
-      ["Schedule unavailable", (show) => show.freshness === "unavailable"],
-      ["In development", (show) => show.status === "In Development"],
-      ["Status undetermined", (show) => !show.status || show.status === "To Be Determined"],
-      ["Ended", (show) => show.status === "Ended"],
-      ["Awaiting a schedule", () => true],
+      [this._t("unavailable"), (show) => show.freshness === "unavailable"],
+      [this._t("development"), (show) => show.status === "In Development"],
+      [this._t("unknownStatus"), (show) => !show.status || show.status === "To Be Determined"],
+      [this._t("ended"), (show) => show.status === "Ended"],
+      [this._t("awaiting"), () => true],
     ].map(([label, test]) => [label, { test, groups: [] }]));
     for (const show of unscheduled) {
       const category = Array.from(statusGroups.values()).find(({ test }) => test(show));
@@ -362,20 +428,20 @@ class TVShowMonitorPanel extends HTMLElement {
     }
     const hasStale = this._scheduleUnavailable || shows.some((show) => show.freshness !== "fresh" || show.truncated);
     const content = this.shadowRoot.querySelector("#content");
-    const relevant = filter === "next7" ? visible.filter(thisWeek) : visible;
+    const relevant = visible.filter((entry) => upcoming(entry.episode) && (filter !== "next7" || thisWeek(entry)));
     const timing = filter === "unscheduled" ? "" : [
-      section("Today", grouped(relevant.filter(({ episode }) => episode.date === today).sort(byEpisode))),
-      section("Upcoming", grouped(relevant.filter(({ episode }) => episode.date > today).sort(byEpisode))),
-      filter === "next7" ? "" : section("Recently aired", grouped(visible.filter(
-        ({ episode }) => episode.date < today && ui.dayDifference(episode.date, today) < 7,
+      section(this._t("today"), grouped(relevant.filter(({ episode }) => episode.date === today).sort(byEpisode))),
+      section(this._t("upcoming"), grouped(relevant.filter(({ episode }) => episode.date > today).sort(byEpisode))),
+      filter === "next7" ? "" : section(this._t("recentlyAired"), grouped(visible.filter(
+        ({ episode }) => episode.confirmed !== false && ui.isAired(episode, today, now) && ui.dayDifference(episode.date, today) < 7,
       ).sort((a, b) => byEpisode(b, a)))),
     ].join("");
     const lifecycle = filter === "next7" ? "" : Array.from(statusGroups, ([name, { groups }]) => section(name, groups)).join("");
     content.innerHTML = `
-      ${hasStale ? '<p class="schedule-warning">Some schedules are unavailable, incomplete or cached. Counts use the known dates.</p>' : ""}
+      ${hasStale ? `<p class="schedule-warning">${this._label("uncertain")} ${this._label("counts")}</p>` : ""}
       ${timing}${lifecycle}
-      ${omitted ? '<button id="more-schedule" type="button">Show more</button>' : ""}
-      ${!shows.length ? this._emptyState() : !timing && !lifecycle ? '<p class="empty">No episodes or shows match these filters.</p>' : ""}
+      ${omitted ? `<button id="more-schedule" type="button">${this._label("more")}</button>` : ""}
+      ${!shows.length ? this._emptyState() : !timing && !lifecycle ? `<p class="empty">${this._label("noMatches")}</p>` : ""}
     `;
     content.querySelectorAll("[data-show-details]").forEach((button) => {
       button.addEventListener("click", () => this._openShowDetails(byId.get(Number(button.dataset.showDetails)), button));
@@ -391,28 +457,29 @@ class TVShowMonitorPanel extends HTMLElement {
     this._syncAdminControls();
   }
 
-  _scheduleTile(show, episodes, group, now, today, locale, zone) {
+  _scheduleTile(show, episodes, group, now, today, locale, zone, name) {
     const ui = this._ui;
     const image = ui.safeHttps(show.image);
     const channel = show.web_channel || show.network;
-    const freshness = ui.freshnessLabel(show.freshness);
+    const freshness = ui.freshnessLabel(show.freshness, this._hass);
     const episodeList = episodes.slice(0, 3).map((episode) => {
       const relative = ui.countdown(episode, now, today, locale);
       const premiere = episode.number === 1 && episode.type === "regular";
-      return `<li><strong>${ui.escapeHtml(ui.episodeLabel(episode))}</strong>
-        <span>${ui.escapeHtml(ui.formatEpisodeTime(episode, locale, zone))}${episode.runtime ? ` · ${ui.escapeHtml(episode.runtime)} min` : ""}</span>
-        ${premiere ? '<span class="episode-tag">Season opener (episode 1)</span>' : ""}
-        ${relative ? `<span>${ui.escapeHtml(relative)}</span>` : ui.isAired(episode, today, now) ? "<span>Aired</span>" : ""}
+      return `<li><strong>${ui.escapeHtml(ui.episodeLabel(episode, this._hass))}</strong>
+        <span>${ui.escapeHtml(ui.formatEpisodeTime(episode, this._hass, zone, today))}${episode.runtime ? ` · ${this._label("minute", { count: episode.runtime })}` : ""}</span>
+        ${premiere ? `<span class="episode-tag">${this._label("premiere")}</span>` : ""}
+        ${relative ? `<span>${ui.escapeHtml(relative)}</span>` : ui.isAired(episode, today, now) ? `<span>${this._label("aired")}</span>` : ""}
       </li>`;
     }).join("");
     return `<article class="card schedule-tile">
       <div class="poster-wrap">${image ? `<img class="poster" src="${ui.escapeHtml(image)}" alt="" loading="lazy">` : '<div class="poster placeholder" aria-hidden="true">TV</div>'}</div>
       <div class="content">
-        <button class="show-link" type="button" data-show-details="${show.id}" data-focus-key="${group}:${show.id}"
-          aria-label="Open ${ui.escapeHtml(show.name)} details">${ui.escapeHtml(show.name)}</button>
+        <button class="show-link" type="button" data-show-details="${show.id}" data-focus-key="${ui.escapeHtml(group)}:${show.id}"
+          aria-label="${this._label("openDetails", { name })}">${ui.escapeHtml(name)}</button>
         ${channel ? `<div class="detail">${ui.escapeHtml(channel)}</div>` : ""}
         ${episodeList ? `<ul class="episode-lines">${episodeList}</ul>` : ""}
-        ${episodes.length > 3 ? `<div class="detail">+${episodes.length - 3} episodes in show details</div>` : ""}
+        ${episodes.length > 3 ? `<div class="detail">${this._label("extraEpisodes", { count: episodes.length - 3 })}</div>` : ""}
+        ${show.truncated ? `<div class="detail">${this._label("partial")}</div>` : ""}
         ${freshness ? `<div class="detail stale-warning">${ui.escapeHtml(freshness)}</div>` : ""}
       </div>
     </article>`;
@@ -432,15 +499,16 @@ class TVShowMonitorPanel extends HTMLElement {
         <p id="show-detail-status"></p>
         <p id="show-detail-seasons" hidden></p>
       </div>
-      <button id="close-show-detail" type="button" autofocus>Close</button>
+      <button id="close-show-detail" type="button" autofocus data-message="close">${this._label("close")}</button>
     </div>
-    <p id="show-summary" role="status">Loading description…</p>
+    <p id="show-summary" role="status">${this._label("loadingDescription")}</p>
     <p id="show-detail-freshness" class="muted" role="status"></p>
+    <section id="show-reminder" class="notice" role="status"></section>
     <div id="show-detail-schedule"></div>
     <div class="show-detail-actions">
       ${link ? `<a href="${ui.escapeHtml(link)}" target="_blank" rel="noopener noreferrer">TVmaze</a>` : ""}
-      ${this._hass.states?.[show.entity_id] ? '<button id="show-entity-info" type="button">Home Assistant entity</button>' : ""}
-      ${this._hass.user?.is_admin === true ? '<button id="show-detail-manage" type="button">Manage shows</button>' : ""}
+      <button id="show-entity-info" type="button" data-message="entity">${this._label("entity")}</button>
+      ${this._hass.user?.is_admin === true ? `<button id="show-detail-manage" type="button" data-message="manage">${this._label("manage")}</button>` : ""}
     </div>`;
     dialog.querySelector("#close-show-detail").onclick = () => dialog.close();
     dialog.querySelector("#show-entity-info")?.addEventListener("click", () => {
@@ -465,8 +533,8 @@ class TVShowMonitorPanel extends HTMLElement {
     this._updateShowDetails();
     const summary = dialog.querySelector("#show-summary");
     this._hass.callWS({ type: `${DOMAIN}/show_details`, show_id: show.id })
-      .then(({ summary: text }) => { summary.textContent = text || "No description available."; })
-      .catch(() => { summary.textContent = "Description unavailable."; });
+      .then(({ summary: text }) => { summary.textContent = text || this._t("noDescription"); })
+      .catch(() => { summary.textContent = this._t("descriptionError"); });
   }
 
   _updateShowDetails() {
@@ -485,8 +553,14 @@ class TVShowMonitorPanel extends HTMLElement {
     const episodeId = this.shadowRoot.activeElement?.dataset.detailEpisodeId;
     const freshness = dialog.querySelector("#show-detail-freshness");
     const seasons = dialog.querySelector("#show-detail-seasons");
-    let markup = '<p class="muted">Episode dates will return when the schedule is available.</p>';
-    let freshnessText = "Schedule unavailable";
+    let markup = `<p class="muted">${this._label("returnDates")}</p>`;
+    let freshnessText = this._t("unavailable");
+    const info = dialog.querySelector("#show-entity-info");
+    info.hidden = !show || !this._hass.states?.[show.entity_id];
+    const reminder = dialog.querySelector("#show-reminder");
+    reminder.hidden = !show;
+    const manage = dialog.querySelector("#show-detail-manage");
+    if (manage) manage.hidden = this._hass.user?.is_admin !== true;
     if (show) {
       const { time_zone: zone } = snapshot;
       const locale = this._hass.locale?.language || navigator.language;
@@ -494,21 +568,36 @@ class TVShowMonitorPanel extends HTMLElement {
       const now = new Date();
       const today = ui.dateKey(now, zone);
       const stamp = Date.parse(show.last_successful_update);
-      const checked = Number.isFinite(stamp) ? new Intl.DateTimeFormat(locale, {
-        timeZone: zone, dateStyle: "medium", timeStyle: "short",
-      }).format(stamp) : "Unavailable";
-      freshnessText = `${ui.freshnessLabel(show.freshness) || "Verified schedule"} · Last successful check ${checked}`;
+      const full = new Intl.DateTimeFormat(locale, {
+        timeZone: zone, dateStyle: "medium", timeStyle: "short", ...ui.clockOptions(this._hass),
+      });
+      const checked = Number.isFinite(stamp) ? full.format(stamp) : this._t("unknown");
+      freshnessText = [
+        ui.freshnessLabel(show.freshness, this._hass) || this._t("fresh"),
+        show.truncated && this._t("partial"),
+        this._t("checked", { time: checked }),
+      ].filter(Boolean).join(" · ");
+      const lines = this._reminderLines(show, full);
+      if (reminder.textContent !== lines.join("")) {
+        reminder.replaceChildren(...lines.map((text, index) => {
+          const line = document.createElement(index ? "p" : "strong");
+          line.textContent = text;
+          return line;
+        }));
+      }
       detail.entityId = show.entity_id;
-      dialog.querySelector("#show-detail-title").textContent = show.name;
+      dialog.querySelector("#show-detail-title").textContent = ui.displayNames(snapshot.shows).get(show.id);
       dialog.querySelector("#show-detail-status").textContent =
-        [show.status, show.web_channel || show.network].filter(Boolean).join(" · ") || "Status undetermined";
+        [this._showStatus(show.status), show.web_channel || show.network].filter(Boolean).join(" · ");
       const numbers = [...new Set(show.episodes.map((episode) => episode.season).filter(Number.isInteger))].sort((a, b) => a - b);
       seasons.hidden = !numbers.length;
-      seasons.textContent = numbers.length ? `Seasons in this schedule ${numbers.join(", ")}` : "";
-      const upcoming = show.episodes.filter((episode) => !ui.isAired(episode, today, now));
-      const recent = show.episodes.filter((episode) => ui.isAired(episode, today, now)).reverse();
-      markup = this._detailEpisodeList("Upcoming episodes", upcoming, locale, zone) +
-        this._detailEpisodeList("Recently aired episodes", recent, locale, zone);
+      seasons.textContent = numbers.length ? this._t("seasons", { numbers: numbers.join(", ") }) : "";
+      const upcoming = show.episodes.filter((episode) => ui.eligible(episode) && !ui.isAired(episode, today, now));
+      const recent = show.episodes.filter((episode) => episode.confirmed !== false && ui.isAired(episode, today, now)).reverse();
+      const unconfirmed = show.episodes.filter((episode) => episode.confirmed === false || (!ui.eligible(episode) && !ui.isAired(episode, today, now)));
+      markup = this._detailEpisodeList(this._t("coming"), upcoming, today, zone) +
+        this._detailEpisodeList(this._t("recentEpisodes"), recent, today, zone) +
+        (unconfirmed.length ? this._detailEpisodeList(this._t("unconfirmed"), unconfirmed, today, zone) : "");
     } else {
       seasons.hidden = true;
     }
@@ -526,415 +615,471 @@ class TVShowMonitorPanel extends HTMLElement {
     dialog.scrollTop = scrollTop;
   }
 
-  _detailEpisodeList(label, episodes, locale, zone) {
+  _showStatus(status) {
+    const key = {
+      "In Development": "development", "Running": "running",
+      "To Be Determined": "unknownStatus", "Ended": "ended",
+    }[status];
+    return key ? this._t(key) : status || this._t("unknownStatus");
+  }
+
+  _reminderLines(show, formatter) {
+    const reminder = show.reminder;
+    const parts = [this._t("reminder")];
+    if (reminder?.status === "scheduled") {
+      const next = show.episodes.find((episode) => episode.id === reminder.episode_id);
+      parts.push(this._t("scheduled", {
+        time: formatter.format(new Date(reminder.at)), episode: ui.episodeLabel(next || {}, this._hass),
+      }));
+      if (reminder.requires_refresh) parts.push(this._t("requiresRefresh"));
+    } else if (["disabled", "date_only", "not_scheduled", "leads_passed"].includes(reminder?.status)) {
+      parts.push(this._t(reminder.status));
+    } else {
+      parts.push(this._t(reminder ? "reminderStale" : "reminderUnknown"));
+    }
+    parts.push(this._t("eventHint"));
+    return parts;
+  }
+
+  _detailEpisodeList(label, episodes, today, zone) {
     const ui = this._ui;
     return `<section><h3>${label}</h3>
       ${episodes.length ? `<ul class="detail-episodes">${episodes.map((episode) => {
         const url = ui.safeHttps(episode.url);
-        const title = ui.escapeHtml(ui.episodeLabel(episode));
+        const title = ui.escapeHtml(ui.episodeLabel(episode, this._hass));
         const link = url ? `<a href="${ui.escapeHtml(url)}" data-detail-episode-id="${ui.escapeHtml(episode.id)}"
           target="_blank" rel="noopener noreferrer">${title}</a>` : title;
         return `<li><div>${link}</div>
-          <span>${ui.escapeHtml(ui.formatEpisodeTime(episode, locale, zone))}${episode.runtime ? ` · ${ui.escapeHtml(episode.runtime)} min` : ""}</span></li>`;
-      }).join("")}</ul>` : '<p class="muted">No known episodes in this window.</p>'}</section>`;
+          <span>${ui.escapeHtml(ui.formatEpisodeTime(episode, this._hass, zone, today))}${episode.runtime ? ` · ${this._label("minute", { count: episode.runtime })}` : ""}</span></li>`;
+      }).join("")}</ul>` : `<p class="muted">${this._label("noKnown")}</p>`}</section>`;
   }
 
   async _openManage() {
     if (this._hass?.user?.is_admin !== true) return;
+    if (!this._manageOpen) {
+      this._manageOpener = this.shadowRoot.activeElement;
+      this._manageScrollTop = 0;
+    }
     this._manageOpen = true;
     const generation = ++this._manageGeneration;
     this._manageData = null;
     this._manageBusy = true;
     this._manageError = "";
     this._manageWarning = "";
-    this._searchQuery = "";
-    this._searchResults = null;
+    this._resetSearch();
     this._pendingRemoveId = null;
-    this._changeMatchId = null;
-    this._manageScrollTop = 0;
-    this._renderManage();
-
+    this._renderManage("#close-manage");
     try {
       const result = await this._hass.callWS({ type: `${DOMAIN}/config` });
-      if (generation !== this._manageGeneration) return;
-      this._manageData = result;
+      if (generation === this._manageGeneration) this._manageData = result;
     } catch (error) {
-      if (generation === this._manageGeneration) this._manageError = this._errorText(error);
+      if (generation === this._manageGeneration) this._manageError = this._t("loadError");
     } finally {
       if (generation === this._manageGeneration) {
         this._manageBusy = false;
-        if (this._manageOpen) this._renderManage();
+        this._renderManage(this._manageError ? "#retry-config" : "#show-search");
       }
     }
   }
 
   _closeManage() {
-    // Invalidate any pending config/search/add/remove result before it can
-    // replace the state of a subsequently reopened dialog.
     this._manageGeneration++;
-    this._searchGeneration++;
     this._manageOpen = false;
     this._manageData = null;
     this._manageBusy = false;
     this._manageError = "";
     this._manageWarning = "";
-    this._searchResults = null;
     this._pendingRemoveId = null;
-    this._changeMatchId = null;
     this._pendingAction = null;
+    this._resetSearch();
     this._cancelShowMutation();
     this._manageScrollTop = 0;
     const host = this.shadowRoot.querySelector("#dialog-host");
-    if (host) host.innerHTML = "";
+    if (host) {
+      if (host.open) host.close();
+      host.innerHTML = "";
+    }
+    const opener = this._manageOpener?.isConnected && !this._manageOpener.closest?.("dialog:not([open])")
+      ? this._manageOpener : this.shadowRoot.querySelector("#manage-shows");
+    opener?.focus?.({ preventScroll: true });
+    this._manageOpener = null;
   }
 
-  _renderManage() {
+  _trapManageFocus(event) {
+    if (event.key !== "Tab") return;
+    const targets = Array.from(event.currentTarget.querySelectorAll(
+      "button:not([disabled]), input:not([disabled]), a[href]",
+    )).filter((node) => node.getClientRects().length);
+    const active = this.shadowRoot.activeElement;
+    if (!targets.length || (active !== targets[event.shiftKey ? 0 : targets.length - 1] && targets.includes(active))) return;
+    event.preventDefault();
+    targets[event.shiftKey ? targets.length - 1 : 0].focus();
+  }
+
+  _resetSearch(query = "", target = null) {
+    this._searchGeneration++;
+    this._searchQuery = query;
+    this._changeMatchId = target;
+    this._searchResults = null;
+    this._searchState = "idle";
+    this._submittedSearch = null;
+    this._pendingChange = null;
+  }
+
+  _syncManagedShows(shows) {
+    const ids = new Set(shows.map((show) => show.id));
+    const previous = this._visibleIds;
+    this._visibleIds = ids;
+    if (!this._manageOpen || !this._manageData || this._manageBusy || !previous) return;
+    if (ids.size === previous.size && [...ids].every((id) => previous.has(id))) return;
+    // Another administrator may have removed the current target during a search.
+    this._resetSearch(this._searchQuery);
+    this._pendingRemoveId = null;
+    this._manageWarning = "";
+    const generation = ++this._manageGeneration;
+    this._manageBusy = true;
+    this._renderManage();
+    this._hass.callWS({ type: `${DOMAIN}/config` }).then((result) => {
+      if (generation === this._manageGeneration) this._manageData = result;
+    }).catch(() => {
+      if (generation !== this._manageGeneration) return;
+      this._manageData = null;
+      this._manageError = this._t("loadError");
+    }).finally(() => {
+      if (generation !== this._manageGeneration) return;
+      this._manageBusy = false;
+      this._renderManage(this._manageError ? "#retry-config" : "#show-search");
+    });
+  }
+
+  _renderManage(focus) {
     const host = this.shadowRoot.querySelector("#dialog-host");
     if (!host || !this._manageOpen) return;
-
     const previousBody = host.querySelector(".dialog-body");
     if (previousBody) this._manageScrollTop = previousBody.scrollTop;
-
+    const active = this.shadowRoot.activeElement;
+    const priorId = active?.id && active !== host ? active.id : null;
+    const priorPosition = active?.selectionStart;
+    const error = this._manageError;
+    const warning = this._manageWarning;
     host.innerHTML = `
-      <div class="dialog-backdrop" id="manage-backdrop">
-        <div class="manage-dialog" role="dialog" aria-modal="true" aria-labelledby="manage-title">
-          <div class="dialog-header">
-            <div>
-              <h2 id="manage-title">Manage shows</h2>
-              <p>Add, remove or correct show matches without leaving the viewer.</p>
-            </div>
-            <button id="close-manage" class="icon-button" type="button" aria-label="Close">×</button>
-          </div>
-          <div class="dialog-body">
-            ${this._manageError ? `<div class="notice error">${this._escape(this._manageError)}</div>` : ""}
-            ${this._manageWarning ? `<div class="notice warning">${this._escape(this._manageWarning)}</div>` : ""}
-            ${this._manageData ? this._manageBody() : `<div class="loading">${this._manageBusy ? "Loading followed shows…" : "Unable to load followed shows."}</div>`}
-          </div>
-        </div>
+      <div class="dialog-header">
+        <div><h2 id="manage-title">${this._label("manage")}</h2><p>${this._label("manageHint")}</p></div>
+        <button id="close-manage" class="icon-button" type="button" aria-label="${this._label("close")}">×</button>
       </div>
-    `;
-
-    const backdrop = host.querySelector("#manage-backdrop");
-    const dialogBody = host.querySelector(".dialog-body");
-    if (dialogBody) dialogBody.scrollTop = this._manageScrollTop;
+      <div class="dialog-body">
+        ${error || warning ? `<div tabindex="-1" id="manage-message" role="alert" class="notice ${error ? "error" : "warning"}">${this._escape(error || warning)}</div>` : ""}
+        ${this._manageData ? this._manageBody() : this._manageBusy
+          ? `<div class="loading" role="status">${this._label("loadingShows")}</div>`
+          : `<button type="button" id="retry-config" class="primary-button">${this._label("retry")}</button>`}
+      </div>`;
     host.querySelector("#close-manage").addEventListener("click", () => this._closeManage());
-    backdrop.addEventListener("click", (event) => {
-      if (event.target === backdrop) this._closeManage();
-    });
-    backdrop.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") this._closeManage();
-    });
-
+    host.querySelector("#retry-config")?.addEventListener("click", () => this._openManage());
     const searchForm = host.querySelector("#show-search-form");
     if (searchForm) searchForm.addEventListener("submit", (event) => this._searchShows(event));
     const searchInput = host.querySelector("#show-search");
     if (searchInput) searchInput.addEventListener("input", () => {
       this._searchQuery = searchInput.value;
+      // Keep the actual input in place for IME composition and caret movement.
+      this._resetSearch(this._searchQuery, this._changeMatchId);
+      const results = host.querySelector("#search-results");
+      if (results) results.innerHTML = "";
+      const button = host.querySelector("#submit-search");
+      if (button) {
+        button.disabled = !this._searchQuery.trim();
+        button.textContent = this._t("search");
+      }
     });
-
+    host.querySelector("#retry-search")?.addEventListener("click", (event) => this._searchShows(event));
     host.querySelectorAll("[data-remove-id]").forEach((button) => {
       button.addEventListener("click", () => {
         this._pendingRemoveId = Number(button.dataset.removeId);
+        this._resetSearch();
         this._manageError = "";
-        this._renderManage();
+        this._renderManage("[data-cancel-remove]");
       });
     });
-    host.querySelectorAll("[data-cancel-remove]").forEach((button) => {
-      button.addEventListener("click", () => {
-        this._pendingRemoveId = null;
-        this._renderManage();
-      });
+    host.querySelector("[data-cancel-remove]")?.addEventListener("click", () => {
+      const id = this._pendingRemoveId;
+      this._pendingRemoveId = null;
+      this._renderManage(`[data-remove-id="${id}"]`);
     });
     host.querySelectorAll("[data-confirm-remove]").forEach((button) => {
       button.addEventListener("click", () => this._removeShow(Number(button.dataset.confirmRemove)));
     });
     host.querySelectorAll("[data-add-id]").forEach((button) => {
       button.addEventListener("click", () => {
-        if (this._changeMatchId !== null) this._changeShowMatch(Number(button.dataset.addId));
-        else this._addShow(Number(button.dataset.addId));
+        const id = Number(button.dataset.addId);
+        if (this._changeMatchId !== null) this._changeShowMatch(id);
+        else this._addShow(id);
       });
     });
     host.querySelectorAll("[data-change-match-id]").forEach((button) => {
       button.addEventListener("click", () => {
         const id = Number(button.dataset.changeMatchId);
-        const show = this._manageData?.shows?.find((item) => Number(item.tvmaze_id) === id);
+        const show = this._managedShow(id);
         if (!show) return;
-        this._changeMatchId = id;
         this._pendingRemoveId = null;
-        this._searchQuery = show.entered_name || show.canonical_name;
-        this._searchResults = null;
+        this._resetSearch(show.entered_name || show.canonical_name, id);
         this._manageError = "";
-        this._renderManage();
-        this.shadowRoot.querySelector("#show-search")?.focus?.();
+        this._renderManage("#show-search");
+        host.querySelector("#show-search")?.select();
       });
     });
     host.querySelector("#cancel-change-match")?.addEventListener("click", () => {
-      this._changeMatchId = null;
-      this._searchQuery = "";
-      this._searchResults = null;
+      const id = this._changeMatchId;
+      this._resetSearch();
       this._manageError = "";
-      this._renderManage();
+      this._renderManage(`[data-change-match-id="${id}"]`);
     });
+    host.querySelector("#cancel-replacement")?.addEventListener("click", () => {
+      const id = this._pendingChange;
+      this._pendingChange = null;
+      this._renderManage(`[data-add-id="${id}"]`);
+    });
+    host.querySelector("#confirm-replacement")?.addEventListener("click", () => {
+      this._changeShowMatch(this._pendingChange, true);
+    });
+
+    if (!host.open) host.showModal?.();
+    const body = host.querySelector(".dialog-body");
+    if (body) body.scrollTop = this._manageScrollTop;
+    const preferred = focus ? host.querySelector(focus) : priorId && host.querySelector(`#${priorId}`);
+    const target = preferred && !preferred.disabled ? preferred : host.querySelector("#close-manage");
+    target?.focus?.({ preventScroll: true });
+    if (target === searchInput && priorId === "show-search" && priorPosition != null) {
+      searchInput.setSelectionRange?.(priorPosition, priorPosition);
+    }
+    if (focus) target?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  _managedShow(id) {
+    return this._manageData?.shows.find((show) => show.tvmaze_id === id);
   }
 
   _manageBody() {
-    const data = this._manageData;
-    const shows = [...(data.shows || [])].sort((a, b) =>
-      a.canonical_name.localeCompare(b.canonical_name, undefined, { sensitivity: "base", numeric: true }) || Number(a.tvmaze_id) - Number(b.tvmaze_id)
-    );
-    const atLimit = shows.length >= data.max_shows;
+    const { shows, max_shows: limit } = this._manageData;
+    const changing = this._managedShow(this._changeMatchId);
+    const atLimit = shows.length >= limit && !changing;
+    const disabled = this._manageBusy ? "disabled" : "";
+    const pending = this._searchState === "pending";
     return `
       <section class="manage-section">
         <div class="manage-section-heading">
-          <h3>Followed shows</h3>
-          <span>${shows.length} / ${data.max_shows}</span>
+          <h3>${this._label(changing ? "match" : "addTitle")}</h3>
+          ${changing ? `<button id="cancel-change-match" type="button" class="text-button" ${disabled}>${this._label("cancel")}</button>` : ""}
         </div>
-        ${shows.length ? `<div class="manage-list">${shows.map((show) => this._manageShowRow(show)).join("")}</div>` : `<div class="inline-empty">No shows are currently being monitored.</div>`}
+        ${changing ? `<div class="helper">${this._label("chooseFor", { show: ui.showLabel(changing) })}</div>` : ""}
+        ${atLimit ? `<div class="helper">${this._label("atLimit", { count: limit })}</div>` : `
+          <form id="show-search-form" class="search-form">
+            <input id="show-search" type="search" maxlength="100" autocomplete="off" aria-label="${this._label("find")}"
+              aria-controls="search-results" placeholder="${this._label("find")}" value="${this._escapeAttr(this._searchQuery)}" ${disabled}>
+            <button id="submit-search" class="primary-button" type="submit"
+              ${disabled || pending || !this._searchQuery.trim() ? "disabled" : ""}>${this._label("search")}</button>
+          </form>
+          <div id="search-results">${this._searchResultsMarkup()}</div>`}
       </section>
       <section class="manage-section">
         <div class="manage-section-heading">
-          <h3>${this._changeMatchId !== null ? "Change TVmaze match" : "Add a show"}</h3>
-          ${this._changeMatchId !== null ? `<button id="cancel-change-match" type="button" class="text-button" ${this._manageBusy ? "disabled" : ""}>Cancel</button>` : ""}
+          <h3>${this._label("following")}</h3>
+          <span>${shows.length} / ${limit}</span>
         </div>
-        ${this._changeMatchId !== null ? `<div class="helper">Choose a new TVmaze result for ${this._escape(shows.find((show) => Number(show.tvmaze_id) === this._changeMatchId)?.canonical_name || "this show")}.</div>` : ""}
-        <form id="show-search-form" class="search-form">
-          <input id="show-search" type="search" maxlength="100" autocomplete="off" placeholder="Search TVmaze by show title" value="${this._escapeAttr(this._searchQuery)}" ${this._manageBusy || (atLimit && this._changeMatchId === null) ? "disabled" : ""}>
-          <button class="primary-button" type="submit" ${this._manageBusy || (atLimit && this._changeMatchId === null) ? "disabled" : ""}>${this._manageBusy ? "Working…" : "Search"}</button>
-        </form>
-        ${atLimit && this._changeMatchId === null ? `<div class="helper">You have reached the ${data.max_shows}-show limit.</div>` : ""}
-        ${this._searchResults === null ? "" : this._searchResultsMarkup()}
-      </section>
-    `;
+        ${shows.length ? `<div class="manage-list">${shows.map((show) => this._manageShowRow(show)).join("")}</div>` :
+          `<div class="inline-empty">${this._label("noneFollowed")}</div>`}
+      </section>`;
+  }
+
+  _referenceList(show) {
+    return show.references?.length ? `<span class="row-meta">${this._label("references")} · ${this._escape(show.references.join(", "))}</span>` : "";
   }
 
   _manageShowRow(show) {
-    const confirming = this._pendingRemoveId === Number(show.tvmaze_id);
-    const entered = show.entered_name && show.entered_name !== show.canonical_name
-      ? `<span class="row-meta">Matched from “${this._escape(show.entered_name)}”</span>`
-      : "";
-    if (confirming) {
-      return `
-        <div class="manage-row confirm-row">
-          <div class="row-copy">
-            <strong>Remove ${this._escape(show.canonical_name)}?</strong>
-            <span class="row-meta">Its TV Show Monitor sensor and device will be removed on reload.</span>
-          </div>
-          <div class="row-actions">
-            <button class="secondary-button" type="button" data-cancel-remove ${this._manageBusy ? "disabled" : ""}>Cancel</button>
-            <button class="danger-button" type="button" data-confirm-remove="${this._escapeAttr(show.tvmaze_id)}" ${this._manageBusy ? "disabled" : ""}>${this._pendingAction?.type === "remove" && this._pendingAction.id === Number(show.tvmaze_id) ? "Removing…" : "Remove"}</button>
-          </div>
-        </div>
-      `;
-    }
-    return `
-      <div class="manage-row">
-        <div class="row-copy">
-          <strong>${this._escape(show.canonical_name)}</strong>
-          ${entered}
+    const name = this._escape(ui.showLabel(show));
+    const id = this._escapeAttr(show.tvmaze_id);
+    const disabled = this._manageBusy ? "disabled" : "";
+    if (show.tvmaze_id === this._pendingRemoveId) {
+      return `<div class="manage-row confirm-row">
+        <div id="remove-description" class="row-copy">
+          <strong>${this._label("removeAsk", { show: ui.showLabel(show) })}</strong>
+          <span class="row-meta">${this._label("removeHint")}</span>${this._referenceList(show)}
         </div>
         <div class="row-actions">
-          <button class="text-button" type="button" data-change-match-id="${this._escapeAttr(show.tvmaze_id)}" ${this._manageBusy ? "disabled" : ""}>Change match</button>
-          <button class="text-button danger-text" type="button" data-remove-id="${this._escapeAttr(show.tvmaze_id)}" ${this._manageBusy ? "disabled" : ""}>Remove</button>
+          <button type="button" class="secondary-button" data-cancel-remove aria-describedby="remove-description" ${disabled}>${this._label("cancel")}</button>
+          <button type="button" class="danger-button" data-confirm-remove="${id}" aria-describedby="remove-description"
+            aria-label="${this._label("remove")} ${name}" ${disabled}>${this._label(this._pendingAction?.type === "remove" ? "removing" : "remove")}</button>
         </div>
+      </div>`;
+    }
+    const entered = show.entered_name && show.entered_name !== show.canonical_name;
+    return `<div class="manage-row">
+      <div class="row-copy">
+        <strong>${name}</strong>
+        ${entered ? `<span class="row-meta">${this._label("from", { title: show.entered_name })}</span>` : ""}
       </div>
-    `;
+      <div class="row-actions">
+        <button type="button" class="text-button" data-change-match-id="${id}" aria-label="${this._label("change")} ${name}" ${disabled}>${this._label("change")}</button>
+        <button type="button" class="text-button danger-text" data-remove-id="${id}" aria-label="${this._label("remove")} ${name}" ${disabled}>${this._label("remove")}</button>
+      </div>
+    </div>`;
   }
 
   _searchResultsMarkup() {
+    if (this._searchState === "pending") return `<p role="status">${this._label("searching")}</p>`;
+    if (this._searchState === "failed") return `<div class="search-failure">
+      <p class="notice error" role="alert" id="search-error">${this._label("failedSearch")}</p>
+      <button id="retry-search" class="secondary-button" aria-describedby="search-error" type="button">${this._label("retry")}</button>
+    </div>`;
+    if (this._searchResults === null) return "";
     if (!this._searchResults.length) {
-      return `<div class="inline-empty search-empty">No matching TVmaze shows found.</div>`;
+      return `<p class="inline-empty search-empty" role="status">${this._label("noResults")}</p>`;
     }
-    return `<div class="search-results">${this._searchResults.map((candidate) => this._candidateRow(candidate)).join("")}</div>`;
+    const current = this._managedShow(this._changeMatchId);
+    const next = this._searchResults.find((item) => item.tvmaze_id === this._pendingChange);
+    if (current && next) {
+      const comparison = this._label("replace", { old: ui.showLabel(current), next: ui.showLabel(next) });
+      const disabled = this._manageBusy ? "disabled" : "";
+      return `<div class="manage-row confirm-row">
+        <div id="replacement-description" class="row-copy">
+          <strong>${comparison}</strong><span class="row-meta">${this._label("impact")}</span>
+          ${this._referenceList(current)}
+        </div>
+        <div class="row-actions">
+          <button id="cancel-replacement" type="button" class="secondary-button" aria-describedby="replacement-description" ${disabled}>${this._label("cancel")}</button>
+          <button id="confirm-replacement" type="button" class="danger-button" aria-describedby="replacement-description"
+            aria-label="${this._label("confirm")} · ${comparison}" ${disabled}>${this._label(this._manageBusy ? "saving" : "confirm")}</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="search-results">
+      <div role="status" class="helper">${this._label("results", { count: this._searchResults.length })}</div>
+      ${this._searchResults.map((item) => this._candidateRow(item)).join("")}
+    </div>`;
   }
 
   _candidateRow(candidate) {
-    const details = [
-      candidate.premiered ? String(candidate.premiered).slice(0, 4) : null,
-      candidate.country,
-      candidate.network,
-      candidate.status,
-    ].filter(Boolean).join(" · ");
-    const alreadyAdded = candidate.already_added === true;
-    const isCurrent = this._changeMatchId !== null &&
-      Number(candidate.tvmaze_id) === this._changeMatchId;
-    const unavailable = alreadyAdded || this._manageBusy;
-    const actionLabel = isCurrent ? "Current" : alreadyAdded ? "Already followed" :
-      this._pendingAction?.id === Number(candidate.tvmaze_id) ?
-        (this._changeMatchId !== null ? "Changing…" : "Adding…") :
-        this._changeMatchId !== null ? "Use match" : "Add";
-    return `
-      <div class="candidate-row">
-        <div class="row-copy">
-          <strong>${this._escape(candidate.name)}</strong>
-          ${details ? `<span class="row-meta">${this._escape(details)}</span>` : ""}
-        </div>
-        <button class="${alreadyAdded ? "secondary-button" : "primary-button"}" type="button" data-add-id="${this._escapeAttr(candidate.tvmaze_id)}" ${unavailable ? "disabled" : ""}>${actionLabel}</button>
+    const id = candidate.tvmaze_id;
+    const current = id === this._changeMatchId;
+    const followed = candidate.already_added === true || Boolean(this._managedShow(id));
+    const label = current ? "current" : followed ? "added" :
+      this._pendingAction?.id === id ? "adding" : this._changeMatchId !== null ? "use" : "add";
+    const name = this._escape(ui.showLabel(candidate));
+    return `<div class="candidate-row">
+      <div class="row-copy"><strong>${name}</strong>
+        ${candidate.status ? `<span class="row-meta">${this._escape(this._showStatus(candidate.status))}</span>` : ""}
       </div>
-    `;
+      <button class="${followed ? "secondary-button" : "primary-button"}" type="button"
+        data-add-id="${this._escapeAttr(id)}" aria-label="${this._label(label)} ${name}"
+        ${followed || this._manageBusy || current ? "disabled" : ""}>${this._label(label)}</button>
+    </div>`;
   }
 
   async _searchShows(event) {
     event.preventDefault();
-    const input = this.shadowRoot.querySelector("#show-search");
-    const query = input?.value?.trim() || "";
-    if (!query || this._manageBusy) return;
-
-    this._searchQuery = query;
-    const generation = this._manageGeneration;
-    const searchGeneration = ++this._searchGeneration;
-    this._manageBusy = true;
+    const query = this.shadowRoot.querySelector("#show-search")?.value.trim();
+    if (!query || this._manageBusy || this._searchState === "pending") return;
+    this._resetSearch(query, this._changeMatchId);
+    this._pendingRemoveId = null;
     this._manageError = "";
     this._manageWarning = "";
-    this._searchResults = null;
-    this._renderManage();
+    const generation = this._searchGeneration;
+    this._searchState = "pending";
+    this._renderManage("#show-search");
     try {
       const result = await this._hass.callWS({ type: `${DOMAIN}/search`, query });
-      if (generation !== this._manageGeneration || searchGeneration !== this._searchGeneration) return;
-      this._searchQuery = result.query;
-      this._searchResults = result.candidates || [];
-    } catch (error) {
-      if (generation === this._manageGeneration && searchGeneration === this._searchGeneration) {
-        this._manageError = this._errorText(error);
-        this._searchResults = [];
-      }
-    } finally {
-      if (generation === this._manageGeneration && searchGeneration === this._searchGeneration) {
-        this._manageBusy = false;
-        if (this._manageOpen) this._renderManage();
-      }
+      if (generation !== this._searchGeneration) return;
+      if (result.query !== query || !Array.isArray(result.candidates)) throw new Error("Invalid search response");
+      this._submittedSearch = { query, target: this._changeMatchId };
+      this._searchState = "complete";
+      this._searchResults = result.candidates;
+    } catch {
+      if (generation !== this._searchGeneration) return;
+      this._searchState = "failed";
     }
+    const focus = this._searchState === "failed" ? "#retry-search"
+      : this._searchResults?.some((item) => !item.already_added) ? "[data-add-id]:not([disabled])" : "#show-search";
+    this._renderManage(focus);
+  }
+
+  _selectedCandidate(id) {
+    const search = this._submittedSearch;
+    return !this._manageBusy && search && this._searchQuery.trim() === search.query &&
+      this._changeMatchId === search.target && !this._managedShow(id) &&
+      this._searchResults?.some((item) => item.tvmaze_id === id && !item.already_added);
   }
 
   async _addShow(tvmazeId) {
-    if (this._manageBusy || !this._searchQuery) return;
-    const currentCount = this._manageData?.shows?.length ?? this._lastStableShows?.length ?? 0;
-    this._beginShowMutation(currentCount + 1);
-    this._pendingAction = { type: "add", id: tvmazeId };
-    const generation = this._manageGeneration;
-    this._manageBusy = true;
-    this._manageError = "";
-    this._manageWarning = "";
-    this._renderManage();
-    try {
-      const result = await this._hass.callWS({
-        type: `${DOMAIN}/add`,
-        query: this._searchQuery,
-        tvmaze_id: tvmazeId,
-      });
-      if (generation !== this._manageGeneration) return;
-      this._manageData = result;
-      this._searchQuery = "";
-      this._searchResults = null;
-      this._pendingRemoveId = null;
-      if (result.reloaded === false) {
-        this._cancelShowMutation();
-        this._manageWarning = "The show was saved, but Home Assistant could not reload TV Show Monitor. Reload the integration manually to apply the change.";
-      } else {
-        this._showMutationExpectedCount = null;
-        this._showMutationNewId = null;
-        this._renderContent();
-      }
-    } catch (error) {
-      if (generation === this._manageGeneration) {
-        this._cancelShowMutation();
-        this._manageError = this._errorText(error);
-      }
-    } finally {
-      if (generation === this._manageGeneration) {
-        this._pendingAction = null;
-        this._manageBusy = false;
-        if (this._manageOpen) this._renderManage();
-      }
-    }
+    if (this._changeMatchId !== null || !this._selectedCandidate(tvmazeId)) return;
+    await this._saveChange("add", {
+      type: `${DOMAIN}/add`, query: this._submittedSearch.query, tvmaze_id: tvmazeId,
+    });
   }
 
   async _removeShow(tvmazeId) {
-    if (this._manageBusy) return;
-    const currentCount = this._manageData?.shows?.length ?? this._lastStableShows?.length ?? 0;
-    this._beginShowMutation(currentCount - 1);
-    this._pendingAction = { type: "remove", id: tvmazeId };
+    if (this._manageBusy || this._pendingRemoveId !== tvmazeId || !this._managedShow(tvmazeId)) return;
+    await this._saveChange("remove", { type: `${DOMAIN}/remove`, tvmaze_id: tvmazeId });
+  }
+
+  async _changeShowMatch(tvmazeId, confirmed = false) {
+    if (!this._managedShow(this._changeMatchId) || !this._selectedCandidate(tvmazeId)) return;
+    if (!confirmed || this._pendingChange !== tvmazeId) {
+      this._pendingChange = tvmazeId;
+      this._renderManage("#cancel-replacement");
+      return;
+    }
+    await this._saveChange("change", {
+      type: `${DOMAIN}/change_match`, old_tvmaze_id: this._changeMatchId,
+      tvmaze_id: tvmazeId, query: this._submittedSearch.query, confirm_device_change: true,
+    });
+  }
+
+  async _saveChange(type, request) {
     const generation = this._manageGeneration;
+    const id = request.tvmaze_id;
+    const shows = this._manageData.shows;
+    const index = shows.findIndex((show) => show.tvmaze_id === id);
     this._manageBusy = true;
+    this._pendingAction = { type, id };
     this._manageError = "";
     this._manageWarning = "";
+    this._beginShowMutation(shows.length + (type === "remove" ? -1 : type === "add" ? 1 : 0), type === "change" ? id : null);
     this._renderManage();
+    let focus = "#show-search";
     try {
-      const result = await this._hass.callWS({ type: `${DOMAIN}/remove`, tvmaze_id: tvmazeId });
+      const result = await this._hass.callWS(request);
       if (generation !== this._manageGeneration) return;
       this._manageData = result;
       this._pendingRemoveId = null;
-      this._searchResults = null;
-      if (result.reloaded === false) {
-        this._cancelShowMutation();
-        this._manageWarning = "The removal was saved, but Home Assistant could not reload TV Show Monitor. Reload the integration manually to apply the change.";
-      } else {
-        this._showMutationExpectedCount = null;
-        this._showMutationNewId = null;
-        this._renderContent();
+      this._resetSearch();
+      if (result.reloaded === false) this._manageWarning = this._t("reloadFailed");
+      if (type === "remove" && result.shows.length) {
+        const next = result.shows[Math.min(index, result.shows.length - 1)];
+        focus = `[data-remove-id="${next.tvmaze_id}"]`;
+      } else if (type === "change" || result.shows.length >= result.max_shows) {
+        focus = `[data-change-match-id="${id}"]`;
       }
     } catch (error) {
-      if (generation === this._manageGeneration) {
-        this._cancelShowMutation();
-        this._manageError = this._errorText(error);
-      }
-    } finally {
-      if (generation === this._manageGeneration) {
-        this._pendingAction = null;
-        this._manageBusy = false;
-        if (this._manageOpen) this._renderManage();
-      }
-    }
-  }
-
-  async _changeShowMatch(tvmazeId) {
-    if (this._manageBusy || this._changeMatchId === null || !this._searchQuery) return;
-    const oldId = this._changeMatchId;
-    const currentCount = this._manageData?.shows?.length ?? this._lastStableShows?.length ?? 0;
-    this._beginShowMutation(currentCount, tvmazeId);
-    this._pendingAction = { type: "change", id: tvmazeId };
-    const generation = this._manageGeneration;
-    this._manageBusy = true;
-    this._manageError = "";
-    this._manageWarning = "";
-    this._renderManage();
-    try {
-      const result = await this._hass.callWS({
-        type: `${DOMAIN}/change_match`,
-        old_tvmaze_id: oldId,
-        tvmaze_id: tvmazeId,
-        query: this._searchQuery,
-      });
       if (generation !== this._manageGeneration) return;
-      this._manageData = result;
-      this._changeMatchId = null;
-      this._searchQuery = "";
-      this._searchResults = null;
-      if (result.reloaded === false) {
-        this._cancelShowMutation();
-        this._manageWarning = "The new match was saved, but Home Assistant could not reload TV Show Monitor. Reload the integration manually to apply the change.";
-      } else {
-        this._showMutationExpectedCount = null;
-        this._showMutationNewId = null;
-        this._renderContent();
-      }
-    } catch (error) {
-      if (generation === this._manageGeneration) {
-        this._cancelShowMutation();
-        this._manageError = this._errorText(error);
+      this._manageError = this._errorText(error, "saveFailed");
+      if (["unknown_show", "invalid_selection", "duplicate_show"].includes(error?.code)) {
+        this._resetSearch(this._searchQuery);
+        this._pendingRemoveId = null;
+        if (error.code === "unknown_show") {
+          this._manageData = null;
+          this._manageError = this._t("changed");
+        }
       }
     } finally {
       if (generation === this._manageGeneration) {
         this._pendingAction = null;
         this._manageBusy = false;
-        if (this._manageOpen) this._renderManage();
+        this._cancelShowMutation();
+        this._renderManage(this._manageError || this._manageWarning ? "#manage-message" : focus);
       }
     }
   }
 
-  _errorText(error) {
-    if (typeof error?.message === "string" && error.message) return error.message;
-    if (typeof error?.code === "string" && error.code) return error.code.replaceAll("_", " ");
-    return "Something went wrong while updating TV Show Monitor.";
+  _errorText(error, fallback = "requestError") {
+    return this._t(["cannot_connect", "invalid_selection", "duplicate_show"].includes(error?.code) ? error.code : fallback);
   }
 
   _showFromState(entityId, state) {
@@ -946,12 +1091,10 @@ class TVShowMonitorPanel extends HTMLElement {
     const hasEpisode = attr.next_episode_found === true;
     let group = "unscheduled";
 
-    if (hasEpisode && localDate === todayKey) {
+    if (hasEpisode && ((airing && airing <= now) || (localDate && localDate < todayKey))) {
+      group = "recent";
+    } else if (hasEpisode && localDate === todayKey) {
       group = "today";
-    } else if (hasEpisode && airing && airing < now) {
-      group = "recent";
-    } else if (hasEpisode && localDate && localDate < todayKey) {
-      group = "recent";
     } else if (hasEpisode) {
       group = "upcoming";
     } else if (state.state === "Ended" || attr.show_status === "Ended") {
@@ -964,7 +1107,7 @@ class TVShowMonitorPanel extends HTMLElement {
       attr,
       airing,
       group,
-      name: attr.show_name || state.attributes.friendly_name || entityId,
+      name: attr.show_label || attr.show_name || state.attributes.friendly_name || entityId,
       hasEpisode,
       recentEpisode: false,
     };
@@ -979,12 +1122,11 @@ class TVShowMonitorPanel extends HTMLElement {
 
   _recentFromShow(show) {
     const { attr } = show;
-    if (attr.previous_episode_id === undefined || !attr.previous_air_stamp) return null;
-
-    const airing = this._dateFromStamp(attr.previous_air_stamp);
-    if (!airing) return null;
-
-    const dayDifference = this._dayDifference(this._dateKey(new Date()), this._dateKey(airing));
+    if (attr.previous_episode_id == null) return null;
+    const airing = this._airingDate({ air_stamp: attr.previous_air_stamp, air_time: attr.previous_air_time });
+    const date = airing ? this._dateKey(airing) : attr.previous_air_date;
+    if (!date) return null;
+    const dayDifference = this._dayDifference(this._dateKey(new Date()), date);
     if (dayDifference !== 0 && dayDifference !== -1) return null;
 
     return {
@@ -1013,20 +1155,20 @@ class TVShowMonitorPanel extends HTMLElement {
     const episodeCode = recentEpisode ? attr.previous_episode_code || "" : attr.episode_code || "";
     const episodeName = recentEpisode ? attr.previous_episode_name || "" : attr.episode_name || "";
     const titleLine = hasEpisode
-      ? [episodeCode, episodeName].filter(Boolean).join(" · ") || (recentEpisode ? "Previous episode" : "Next episode")
+      ? [episodeCode, episodeName].filter(Boolean).join(" · ") || this._t(recentEpisode ? "previous" : "next")
       : this._noEpisodeText(attr.show_status, show.state.state);
     const whenAttr = recentEpisode
       ? { air_date: attr.previous_air_date, air_time: attr.previous_air_time }
       : attr;
     const when = hasEpisode ? this._friendlyAiring(airing, whenAttr) : "";
     const finalEpisode = show.group === "ended" && attr.final_episode_code
-      ? `Last listed episode: ${attr.final_episode_code}${attr.final_episode_name ? ` · ${attr.final_episode_name}` : ""}`
+      ? `${this._t("lastListed")} · ${attr.final_episode_code}${attr.final_episode_name ? ` · ${attr.final_episode_name}` : ""}`
       : "";
     const runtime = recentEpisode ? null : attr.runtime;
     const freshness = this._freshnessWarning(show);
 
     return `
-      <article class="card" data-entity-id="${this._escapeAttr(show.entityId)}" tabindex="0" role="button" aria-label="Open ${this._escapeAttr(show.name)} details">
+      <article class="card" data-entity-id="${this._escapeAttr(show.entityId)}" tabindex="0" role="button" aria-label="${this._label("openDetails", { name: show.name })}">
         <div class="poster-wrap">
           ${picture ? `<img class="poster" src="${this._escapeAttr(picture)}" alt="" loading="lazy">` : `<div class="poster placeholder">TV</div>`}
         </div>
@@ -1036,7 +1178,7 @@ class TVShowMonitorPanel extends HTMLElement {
           ${when ? `<div class="detail">${when}</div>` : ""}
           ${channel ? `<div class="detail">${this._escape(channel)}</div>` : ""}
           ${finalEpisode ? `<div class="detail muted">${this._escape(finalEpisode)}</div>` : ""}
-          ${runtime ? `<div class="detail muted">${this._escape(String(runtime))} min</div>` : ""}
+          ${runtime ? `<div class="detail muted">${this._label("minute", { count: runtime })}</div>` : ""}
           ${freshness ? `<div class="detail stale-warning" role="status">${this._escape(freshness)}</div>` : ""}
         </div>
       </article>
@@ -1047,26 +1189,25 @@ class TVShowMonitorPanel extends HTMLElement {
     const attr = show.attr;
     if (attr.last_attempt_successful === false) {
       if (show.state.state === "unavailable" || show.state.state === "unknown") {
-        return "Latest update failed; schedule is not yet available.";
+        return this._t("notYet");
       }
-      return "Latest update failed; showing the last known schedule.";
+      return this._t("checkFailed");
     }
-    // A successful check without a fresh schedule is normal for ended shows.
-    if (attr.show_status === "Ended" && !show.hasEpisode) return "";
     const timestamp = Date.parse(attr.last_successful_update);
     if (!Number.isFinite(timestamp)) return "";
     const interval = Number(attr.poll_interval_hours);
     if (!Number.isFinite(interval) || interval <= 0) return "";
     const hours = (Date.now() - timestamp) / 3600000;
-    if (hours > Math.max(48, interval * 2 + 1)) {
-      return "Schedule may be outdated; the last successful check was overdue.";
+    const period = attr.show_status === "Ended" && !show.hasEpisode ? 30 * 24 : interval;
+    if (hours >= period + 1) {
+      return this._t("overdue");
     }
     return "";
   }
 
   _friendlyAiring(airing, attr) {
     if (!airing) {
-      return this._escape([attr.air_date, attr.air_time].filter(Boolean).join(" · "));
+      return this._escape([attr.air_date, this._t("timeTbd")].filter(Boolean).join(" · "));
     }
 
     const time = this._dateFormatter("time").format(airing);
@@ -1075,17 +1216,17 @@ class TVShowMonitorPanel extends HTMLElement {
     const dayDifference = this._dayDifference(todayKey, airingKey);
 
     if (dayDifference === 0) {
-      const suffix = airing <= new Date() ? `Aired at ${this._escape(time)}` : this._escape(time);
-      return `<strong>Today</strong> · ${suffix}`;
+      const suffix = airing <= new Date() ? this._label("airedAt", { time }) : this._escape(time);
+      return `<strong>${this._label("today")}</strong> · ${suffix}`;
     }
     if (dayDifference === 1) {
-      return `<strong>Tomorrow</strong> · ${this._escape(time)}`;
+      return `<strong>${this._label("tomorrow")}</strong> · ${this._escape(time)}`;
     }
     if (dayDifference === -1) {
-      return `<strong>Yesterday</strong> · ${this._escape(time)}`;
+      return `<strong>${this._label("yesterday")}</strong> · ${this._escape(time)}`;
     }
     if (dayDifference < -1) {
-      return `Aired ${Math.abs(dayDifference)} days ago · ${this._escape(time)}`;
+      return `${new Intl.RelativeTimeFormat(ui.language(this._hass)).format(dayDifference, "day")} · ${this._escape(time)}`;
     }
 
     const date = this._dateFormatter("shortDate").format(airing);
@@ -1099,12 +1240,12 @@ class TVShowMonitorPanel extends HTMLElement {
   _dateFormatter(kind) {
     const zone = this._timeZone();
     const locale = kind === "key" ? "en-CA" : (this._hass?.locale?.language || navigator.language);
-    const key = `${kind}:${locale}:${zone || "local"}`;
+    const key = `${kind}:${locale}:${zone || "local"}:${this._hass?.locale?.time_format}`;
     if (!this._dateFormatters.has(key)) {
       const options = zone ? { timeZone: zone } : {};
       if (kind === "key") Object.assign(options, { year: "numeric", month: "2-digit", day: "2-digit" });
-      else if (kind === "time") Object.assign(options, { hour: "numeric", minute: "2-digit" });
-      else Object.assign(options, { weekday: "short", day: "numeric", month: "short" });
+      else if (kind === "time") Object.assign(options, { hour: "numeric", minute: "2-digit", ...ui.clockOptions(this._hass) });
+      else Object.assign(options, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
       this._dateFormatters.set(key, new Intl.DateTimeFormat(locale, options));
     }
     return this._dateFormatters.get(key);
@@ -1126,11 +1267,11 @@ class TVShowMonitorPanel extends HTMLElement {
   }
 
   _noEpisodeText(status, state) {
-    if (state === "unavailable" || state === "unknown") return "Schedule unavailable";
-    if (status === "Ended" || state === "Ended") return "No more episodes scheduled";
-    if (status === "In Development") return "In development";
-    if (status === "To Be Determined") return "Schedule to be confirmed";
-    return "No upcoming episode yet";
+    if (state === "unavailable" || state === "unknown") return this._t("unavailable");
+    if (status === "Ended" || state === "Ended") return this._t("noMore");
+    if (status === "In Development") return this._t("development");
+    if (status === "To Be Determined") return this._t("tbd");
+    return this._t("noUpcoming");
   }
 
   _dateFromStamp(stamp) {
@@ -1140,7 +1281,7 @@ class TVShowMonitorPanel extends HTMLElement {
   }
 
   _airingDate(attr) {
-    if (attr.air_time === "" || attr.air_time === null) return null;
+    if (attr.airtime_confirmed === false || !attr.air_time) return null;
     return this._dateFromStamp(attr.air_stamp);
   }
 
@@ -1151,10 +1292,8 @@ class TVShowMonitorPanel extends HTMLElement {
   }
 
   _emptyState() {
-    const guidance = this._hass?.user?.is_admin === true
-      ? "Use Manage shows to add one."
-      : "Ask a Home Assistant administrator to add a show.";
-    return `<div class="empty"><strong>No shows yet.</strong><span>${this._escape(guidance)}</span></div>`;
+    const guidance = this._t(this._hass?.user?.is_admin === true ? "useManage" : "askAdmin");
+    return `<div class="empty"><strong>${this._label("noShows")}</strong><span>${this._escape(guidance)}</span></div>`;
   }
 
   _safeUrl(value) {
@@ -1182,13 +1321,13 @@ class TVShowMonitorPanel extends HTMLElement {
 
   _styles() {
     return `
-      :host { display: block; min-height: 100%; background: var(--primary-background-color); color: var(--primary-text-color); }
+      :host { --tv-monitor-muted: color-mix(in srgb, var(--primary-text-color) 82%, var(--card-background-color)); display: block; min-height: 100%; background: var(--primary-background-color); color: var(--primary-text-color); }
       [hidden] { display: none !important; }
       .header-actions, .show-detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .schedule-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0 0 22px; }
       .schedule-summary div { padding: clamp(8px, 2vw, 18px); border: 1px solid var(--divider-color);
-        border-radius: 12px; background: var(--card-background-color); display: flex; flex-direction: column-reverse; gap: 4px; }
-      .schedule-summary dt { color: var(--secondary-text-color); overflow-wrap: anywhere; }
+        border-radius: 12px; background: var(--card-background-color); display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 4px; }
+      .schedule-summary dt { color: var(--tv-monitor-muted); overflow-wrap: anywhere; }
       .schedule-summary dd { margin: 0; font-size: clamp(1.35rem, 3vw, 2rem); font-variant-numeric: tabular-nums; font-weight: 650; }
       .schedule-warning { border-inline-start: 3px solid var(--primary-color); padding-inline-start: 10px; color: var(--primary-text-color); }
       .card.schedule-tile { cursor: default; }
@@ -1198,7 +1337,7 @@ class TVShowMonitorPanel extends HTMLElement {
         cursor: pointer; text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
       .episode-lines, .detail-episodes { list-style: none; padding: 0; margin: 8px 0; }
       .episode-lines li, .detail-episodes li { display: grid; gap: 3px; padding: 7px 0; border-top: 1px solid var(--divider-color); }
-      .episode-lines span, .detail-episodes span { font-size: .9em; color: var(--secondary-text-color); }
+      .episode-lines span, .detail-episodes span { font-size: .9em; color: var(--tv-monitor-muted); }
       .episode-lines .episode-tag { color: var(--primary-text-color); font-weight: 600; }
       #show-detail-dialog { box-sizing: border-box; max-width: min(680px, calc(100vw - 24px));
         width: 100%; max-height: 88vh; overflow-y: auto; overflow-wrap: anywhere; color: var(--primary-text-color);
@@ -1209,15 +1348,18 @@ class TVShowMonitorPanel extends HTMLElement {
       .show-detail-header img { width: clamp(40px, 15vw, 84px); border-radius: 6px; grid-row: span 2; }
       .show-detail-header div { grid-column: 2; }
       .show-detail-header h2 { margin: 0; }
-      .show-detail-header p { margin: 7px 0; color: var(--secondary-text-color); }
-      .show-detail-actions a, .detail-episodes a { color: var(--link-text-color, var(--primary-color)); }
+      .show-detail-header p { margin: 7px 0; color: var(--tv-monitor-muted); }
+      .show-detail-actions a, .detail-episodes a { color: var(--primary-text-color); text-decoration: underline; text-underline-offset: 3px; }
+      #show-reminder { color: var(--primary-text-color); border-inline-start: 3px solid var(--primary-color); }
+      #show-reminder p { margin: 4px 0 0; }
+      :is(button,input,a):focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
       #show-detail-dialog button, #more-schedule { font: inherit; color: var(--primary-text-color); background: var(--card-background-color);
         border: 1px solid var(--divider-color); border-radius: 8px; min-height: 40px; padding: 6px 12px; cursor: pointer; }
       .show-link:focus-visible, #show-detail-dialog :is(button, a):focus-visible, #more-schedule:focus-visible {
         outline: 2px solid var(--primary-color); outline-offset: 2px; }
       * { box-sizing: border-box; }
       button, input { font: inherit; }
-      button { color: inherit; }
+      button { color: inherit; overflow-wrap: anywhere; max-width: 100%; }
       .page { max-width: 1100px; margin: 0 auto; padding: 24px 20px 48px; }
       .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
       .viewer-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
@@ -1227,14 +1369,18 @@ class TVShowMonitorPanel extends HTMLElement {
       .viewer-filter-buttons button { border: 1px solid var(--divider-color); border-radius: 9px; padding: 9px 12px; cursor: pointer; background: var(--card-background-color); }
       .viewer-filter-buttons button[aria-pressed="true"] { border-color: var(--primary-color); background: var(--secondary-background-color); font-weight: 600; }
       .viewer-filter-buttons button:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
-      .stale-warning { margin-top: 4px; color: var(--warning-color, var(--primary-text-color)); font-size: 12px; }
+      .stale-warning { margin-top: 4px; color: var(--primary-text-color); font-size: 12px; }
       #content { position: relative; }
       header { margin-bottom: 28px; display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
-      .header-copy { min-width: 0; }
+      .header-copy { min-width: 0; display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+      #menu-button { display: none; align-items: center; justify-content: center; border: 0; border-radius: 50%;
+        width: 44px; height: 44px; flex: none; color: var(--primary-text-color); background: transparent; cursor: pointer; }
+      #menu-button:hover { background: var(--secondary-background-color); }
+      :host([narrow]) #menu-button { display: inline-flex; }
       h1 { margin: 0 0 6px; font-size: 28px; font-weight: 500; }
-      header p { margin: 0; color: var(--secondary-text-color); font-size: 15px; }
+      header p { margin: 0; color: var(--tv-monitor-muted); font-size: 15px; }
       .manage-button, .primary-button, .secondary-button, .danger-button, .text-button, .icon-button { border: 0; cursor: pointer; }
-      .manage-button { flex: 0 0 auto; min-height: 40px; padding: 9px 14px; border-radius: 10px;
+      .manage-button { flex: 0 1 auto; min-height: 40px; padding: 9px 14px; border-radius: 10px;
         background: var(--card-background-color); color: var(--primary-text-color); border: 1px solid var(--divider-color); font-weight: 600; }
       .manage-button:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 2px; }
       .manage-button[hidden] { display: none; }
@@ -1245,50 +1391,57 @@ class TVShowMonitorPanel extends HTMLElement {
       .card:focus-visible { box-shadow: 0 0 0 2px var(--primary-color); }
       .poster-wrap { width: 100px; flex: 0 0 100px; background: var(--secondary-background-color); }
       .poster { width: 100%; height: 100%; min-height: 150px; object-fit: cover; display: block; }
-      .placeholder { display: grid; place-items: center; color: var(--secondary-text-color); font-size: 20px; }
+      .placeholder { display: grid; place-items: center; color: var(--tv-monitor-muted); font-size: 20px; }
       .content { padding: 14px 16px; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
       .show-name { font-size: 18px; font-weight: 600; line-height: 1.25; }
       .episode { font-size: 14px; line-height: 1.35; margin-bottom: 3px; }
       .detail { font-size: 14px; color: var(--primary-text-color); line-height: 1.35; }
-      .muted { color: var(--secondary-text-color); }
+      .muted { color: var(--tv-monitor-muted); }
       .empty { display: flex; flex-direction: column; gap: 4px; padding: 20px; border-radius: 12px; background: var(--card-background-color); }
-      .empty span { color: var(--secondary-text-color); }
+      .empty span { color: var(--tv-monitor-muted); }
       .viewer-updating { position: absolute; inset: 0; z-index: 2; display: flex; align-items: flex-start; justify-content: flex-end; padding: 8px; border-radius: 12px; background: rgba(0, 0, 0, .06); pointer-events: none; }
-      .viewer-updating span { padding: 7px 10px; border-radius: 999px; background: var(--card-background-color); box-shadow: var(--ha-card-box-shadow, 0 2px 6px rgba(0,0,0,.12)); color: var(--secondary-text-color); font-size: 13px; font-weight: 600; }
-      .dialog-backdrop { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 20px; background: rgba(0, 0, 0, .48); }
-      .manage-dialog { width: min(680px, 100%); max-height: min(760px, calc(100vh - 40px)); display: flex; flex-direction: column; overflow: hidden; border-radius: 16px; background: var(--card-background-color); box-shadow: 0 18px 60px rgba(0,0,0,.28); }
+      .viewer-updating span { padding: 7px 10px; border-radius: 999px; background: var(--card-background-color); box-shadow: var(--ha-card-box-shadow, 0 2px 6px rgba(0,0,0,.12)); color: var(--tv-monitor-muted); font-size: 13px; font-weight: 600; }
+      .manage-dialog { width: min(680px, calc(100vw - 32px)); max-width: 100%; max-height: min(790px, calc(100dvh - 40px));
+        overflow: hidden; overflow-wrap: anywhere; border: 1px solid var(--divider-color); border-radius: 16px;
+        padding: 0; color: var(--primary-text-color); background: var(--card-background-color); box-shadow: 0 18px 60px rgba(0,0,0,.28); }
+      .manage-dialog[open] { display: flex; flex-direction: column; }
+      .manage-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+      .manage-dialog :focus-visible { outline: 2px solid var(--primary-text-color); outline-offset: 2px; }
       .dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 20px 22px 16px; border-bottom: 1px solid var(--divider-color); }
       .dialog-header h2 { margin: 0 0 4px; font-size: 22px; font-weight: 600; }
-      .dialog-header p { margin: 0; color: var(--secondary-text-color); font-size: 14px; }
-      .icon-button { width: 36px; height: 36px; border-radius: 50%; background: transparent; font-size: 26px; line-height: 1; }
+      .dialog-header p { margin: 0; color: var(--tv-monitor-muted); font-size: 14px; }
+      .icon-button { flex: none; width: 44px; height: 44px; border-radius: 50%; background: transparent; font-size: 26px; line-height: 1; }
       .icon-button:hover { background: var(--secondary-background-color); }
-      .dialog-body { min-height: 120px; padding: 20px 22px 24px; overflow-y: auto; }
-      .loading, .inline-empty, .helper { color: var(--secondary-text-color); font-size: 14px; }
+      .dialog-body { min-height: 0; overscroll-behavior: contain; scroll-padding: 14px; padding: 20px 22px 24px; overflow-y: auto; }
+      .loading, .inline-empty, .helper { color: var(--tv-monitor-muted); font-size: 14px; }
       .manage-section + .manage-section { margin-top: 24px; padding-top: 22px; border-top: 1px solid var(--divider-color); }
       .manage-section h3 { margin: 0 0 12px; font-size: 16px; font-weight: 600; }
       .manage-section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-      .manage-section-heading span { color: var(--secondary-text-color); font-size: 13px; }
+      .manage-section-heading span { color: var(--tv-monitor-muted); font-size: 13px; }
       .manage-list, .search-results { display: flex; flex-direction: column; gap: 8px; }
-      .manage-row, .candidate-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 54px; padding: 10px 12px; border: 1px solid var(--divider-color); border-radius: 11px; }
-      .confirm-row { align-items: flex-start; background: var(--secondary-background-color); }
-      .row-copy { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+      .manage-row, .candidate-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; min-height: 54px; padding: 10px 12px; border: 1px solid var(--divider-color); border-radius: 11px; }
+      .confirm-row { align-items: flex-start; margin-top: 12px; background: var(--secondary-background-color); }
+      .row-copy { flex: 1 1 230px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
       .row-copy strong { font-size: 14px; line-height: 1.3; }
-      .row-meta { color: var(--secondary-text-color); font-size: 13px; line-height: 1.35; }
-      .row-actions { display: flex; gap: 8px; flex: 0 0 auto; flex-wrap: wrap; }
-      .search-form { display: flex; gap: 8px; }
+      .row-meta { color: var(--tv-monitor-muted); font-size: 13px; line-height: 1.35; }
+      .row-actions { display: flex; gap: 12px; max-width: 100%; flex: 0 1 auto; flex-wrap: wrap; }
+      .search-form { display: flex; gap: 8px; margin-block: 10px 0; }
       .search-form input { min-width: 0; flex: 1 1 auto; height: 40px; padding: 0 11px; border: 1px solid var(--divider-color); border-radius: 9px; background: var(--primary-background-color); color: var(--primary-text-color); outline: none; }
       .search-form input:focus { border-color: var(--primary-color); box-shadow: 0 0 0 1px var(--primary-color); }
       .primary-button, .secondary-button, .danger-button { flex: 0 0 auto; min-height: 38px; padding: 8px 13px; border-radius: 9px; font-weight: 600; }
       .primary-button { background: var(--secondary-background-color); color: var(--primary-text-color); border: 1px solid var(--divider-color); }
       .secondary-button { background: var(--secondary-background-color); }
-      .danger-button { background: var(--error-color); color: #fff; }
-      .text-button { padding: 7px 4px; background: transparent; font-weight: 600; }
-      .danger-text { color: var(--error-color); }
+      .danger-button { background: #a5202b; color: white; }
+      .text-button { padding: 7px 4px; min-height: 40px; background: transparent; font-weight: 600; }
+      .danger-text { color: var(--primary-text-color); text-decoration: underline 2px var(--error-color, #a5202b); text-underline-offset: 4px; }
       button:disabled, input:disabled { opacity: .55; cursor: default; }
       .search-results, .search-empty, .helper { margin-top: 12px; }
       .notice { margin-bottom: 16px; padding: 10px 12px; border-radius: 9px; font-size: 14px; line-height: 1.4; background: var(--secondary-background-color); }
-      .error { color: var(--error-color); }
-      .warning { color: var(--warning-color, var(--primary-text-color)); }
+      .notice { color: var(--primary-text-color); }
+      .error { border-inline-start: 4px solid var(--error-color, #a5202b); }
+      .warning { border-inline-start: 4px solid var(--warning-color, orange); }
+      @media (max-height: 440px) { .dialog-header p { display: none; } }
+      @media (max-width: 870px) { #menu-button { display: inline-flex; } }
       @media (max-width: 520px) {
         .page { padding: 18px 12px 36px; }
         header { align-items: stretch; flex-direction: column; gap: 14px; }
@@ -1297,12 +1450,17 @@ class TVShowMonitorPanel extends HTMLElement {
         .card { min-height: 135px; }
         .poster-wrap { width: 90px; flex-basis: 90px; }
         .poster { min-height: 135px; }
-        .dialog-backdrop { padding: 0; place-items: end center; }
-        .manage-dialog { width: 100%; max-height: 92vh; border-radius: 16px 16px 0 0; }
+        .manage-dialog { width: 100%; max-height: 94dvh; margin-block: auto 0; border-radius: 16px 16px 0 0; }
+        .dialog-body { padding-bottom: max(24px, env(safe-area-inset-bottom)); }
+        .show-detail-header { grid-template-columns: auto minmax(0, 1fr); gap: 8px; }
+        .show-detail-header div { grid-column: 2; }
+        #close-show-detail { grid-column: 1 / -1; justify-self: end; grid-row: 1; }
+        .show-detail-header img { grid-row: 2; }
+        .show-detail-header div { grid-row: 2; }
         .dialog-header, .dialog-body { padding-left: 16px; padding-right: 16px; }
         .manage-row, .candidate-row { align-items: flex-start; }
-      .manage-row { flex-wrap: wrap; }
         .confirm-row { flex-direction: column; }
+        .manage-row .row-copy, .candidate-row .row-copy { flex: 1 1 auto; }
         .search-form { flex-direction: column; }
         .search-form .primary-button { align-self: flex-end; }
       }
